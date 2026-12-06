@@ -478,6 +478,16 @@ class Api(Server):
         self.assertEqual(self.call("GET", f"/api/v1/jobs/{jid}")[0], 404)
         self.assertEqual(self.call("GET", "/download?id=../../etc/passwd")[0], 404)
 
+    def test_fetch_metadata_requires_auth_for_job_endpoints(self):
+        browser = {"Sec-Fetch-Site": "same-origin"}
+        self.assertEqual(self.call("GET", "/api/v1/jobs", headers=browser)[0], 401)
+        self.assertEqual(self.call("POST", "/api/v1/jobs", GOOD, headers=browser)[0], 401)
+
+        jid = json.loads(self.call("POST", "/api/v1/jobs", GOOD)[1])["id"]
+        for path in (f"/api/v1/jobs/{jid}", f"/api/v1/jobs/{jid}/download", f"/download?id={jid}"):
+            self.assertEqual(self.call("GET", path, headers=browser)[0], 401)
+        self.assertEqual(self.call("DELETE", f"/api/v1/jobs/{jid}", headers=browser)[0], 401)
+
     def test_guards(self):
         self.assertEqual(self.call("GET", "/api/v1/jobs", headers={"Host": "evil.com"})[0], 421)
         self.assertEqual(self.call("GET", "/api/v1/jobs", headers={"Host": "localhost.evil.com"})[0], 421)

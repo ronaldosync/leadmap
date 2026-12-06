@@ -2455,9 +2455,16 @@ class Handler(BaseHTTPRequestHandler):
                 return None, None
         return user, sess
 
+    def browser_request(self):
+        """Fetch Metadata marks requests made by the web browser; legacy clients send none."""
+        return any(k.lower().startswith("sec-fetch-") for k in self.headers)
+
     def job_owner(self, csrf=False):
-        """O dono dos jobs desta requisição: o usuário da sessão, ou o usuário de serviço para
-        clientes sem sessão (scripts/CLI). Com sessão, mutações exigem CSRF. None = recusado."""
+        """O dono dos jobs desta requisição: sessão no browser, usuário de serviço no CLI legado.
+        Com sessão, mutações exigem CSRF. None = recusado."""
+        if self.browser_request():
+            user, _ = self.require_auth(csrf=csrf)
+            return user["id"] if user else None
         user, sess = self.current_auth()
         if not user:
             return getattr(self.server.store, "service_user_id", "") or self.server.store.ensure_service_user()
@@ -2523,16 +2530,24 @@ class Handler(BaseHTTPRequestHandler):
                 return
             return self.download_saved_leads(user, query)
         if path == "/api/v1/jobs":  # null when empty, as before: the docs' health check
-            return self.reply(200, [jobs.public(j) for j in store.all(self.job_owner())] or None)
+            owner = self.job_owner()
+            if owner is None:
+                return
+            return self.reply(200, [jobs.public(j) for j in store.all(owner)] or None)
         m = JOB_PATH.match(path)
         if m:
             owner = self.job_owner()
+            if owner is None:
+                return
             if m.group(2):
                 return self.download(m.group(1), query, owner)
             job = store.get(m.group(1), owner)
             return self.reply(200, jobs.public(job)) if job else self.fail(404, "job not found")
         if path == "/download":  # the old web UI's download link
-            return self.download(urllib.parse.parse_qs(query).get("id", [""])[0], query, self.job_owner())
+            owner = self.job_owner()
+            if owner is None:
+                return
+            return self.download(urllib.parse.parse_qs(query).get("id", [""])[0], query, owner)
         if path == "/api/docs":
             nonce = secrets.token_urlsafe(16)
             csp = f"default-src 'none'; style-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
