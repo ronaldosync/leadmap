@@ -9,6 +9,10 @@ Só acrescenta CSS, HTML e JS ao PAGE; a API de jobs e o worker continuam iguais
 Sem style="" inline (a CSP da engine bloqueia) e sem .innerHTML.
 """
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 _E = lambda s: s.replace("{", "{{").replace("}", "}}")  # PAGE é um template do str.format
 
 _SVG = ('<svg width="%d" height="%d" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
@@ -1237,7 +1241,9 @@ def patch(page):
                '<footer class="foot">', '</script></body></html>')
     for a in anchors:
         if a not in page:
-            raise RuntimeError("ui_extra: trecho não encontrado no PAGE: " + a)
+            logger.warning("ui_extra: anchor missing: %s", a)
+            return page
+
     page = page.replace('</style></head><body>\n<div class="shell">',
                         _E(CSS) + '</style></head><body>\n<div class="shell">\n' + _E(AUTH), 1)
     page = page.replace('<div class="avatar" aria-hidden="true">RL</div>', _E(MENU), 1)

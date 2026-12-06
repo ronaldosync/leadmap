@@ -12,7 +12,7 @@ import threading, time, unittest, unittest.mock, urllib.parse, urllib.request, u
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import browser, details, jobs, maps, serve  # noqa: E402
+import browser, details, jobs, maps, serve, ui_extra  # noqa: E402
 from cdp import CDPError  # noqa: E402
 
 GOOD = {"name": "t", "keywords": ["cafes in Austin"], "lang": "en", "lat": "30.2", "lon": "-97.7", "max_time": 60}
@@ -450,6 +450,26 @@ class Server(Fakes):
         out = (r.status, r.read(), r)
         c.close()
         return out
+
+
+class LeadMapIntegration(unittest.TestCase):
+    def test_patch_returns_original_page_when_anchor_is_missing(self):
+        page = "</style></head><body>\n<div class=\"shell\"><div class=\"avatar\" aria-hidden=\"true\">RL</div><footer class=\"foot\"></footer>"
+        with unittest.mock.patch.object(ui_extra.logger, "warning") as warning:
+            self.assertEqual(ui_extra.patch(page), page)
+        warning.assert_called_once()
+        self.assertIn("anchor", warning.call_args.args[0])
+
+    def test_openapi_documents_auth_and_saved_leads(self):
+        paths = serve.OPENAPI["paths"]
+        self.assertIn("/api/v1/auth/*", paths)
+        self.assertIn("/api/v1/leads", paths)
+        self.assertIn("/api/v1/leads/download", paths)
+        self.assertIn("/api/v1/leads/{id}", paths)
+        self.assertRegex(paths["/api/v1/auth/*"]["post"]["summary"], r"auth|CSRF", re.I)
+        self.assertRegex(paths["/api/v1/leads"]["post"]["summary"], r"auth|CSRF|owner", re.I)
+        self.assertRegex(paths["/api/v1/leads/download"]["get"]["summary"], r"auth|owner", re.I)
+        self.assertRegex(paths["/api/v1/leads/{id}"]["delete"]["summary"], r"auth|CSRF|owner", re.I)
 
 
 class Api(Server):

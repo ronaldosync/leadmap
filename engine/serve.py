@@ -312,6 +312,16 @@ OPENAPI = {
                             "it is), download the CSV or JSON. A job the engine was stopped in the middle of "
                             f"resumes from its last finished keyword on the next start. Source and docs: {REPO}"},
     "paths": {
+        "/api/v1/auth/*": {
+            "post": {"summary": "Authentication endpoints; login/register issue HttpOnly SameSite sessions, mutating requests require CSRF"}},
+        "/api/v1/leads": {
+            "get": {"summary": "List the authenticated user's saved leads; owner isolation enforced"},
+            "post": {"summary": "Save leads for the authenticated user; CSRF required"},
+            "delete": {"summary": "Delete the authenticated user's saved leads; CSRF required"}},
+        "/api/v1/leads/download": {
+            "get": {"summary": "Download the authenticated user's saved leads; owner isolation enforced"}},
+        "/api/v1/leads/{id}": {
+            "delete": {"summary": "Delete one saved lead owned by the authenticated user; CSRF required"}},
         "/api/v1/jobs": {
             "get": {"summary": "List jobs, newest first (null when there are none)"},
             "post": {"summary": "Create a job; returns 201 {\"id\": \"<uuid>\"}, or 422 {\"code\", \"message\"}",
