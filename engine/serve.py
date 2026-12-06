@@ -312,8 +312,24 @@ OPENAPI = {
                             "it is), download the CSV or JSON. A job the engine was stopped in the middle of "
                             f"resumes from its last finished keyword on the next start. Source and docs: {REPO}"},
     "paths": {
-        "/api/v1/auth/*": {
-            "post": {"summary": "Authentication endpoints; login/register issue HttpOnly SameSite sessions, mutating requests require CSRF"}},
+        "/api/v1/auth/me": {
+            "get": {"summary": "Return the authenticated user and CSRF token; session is HttpOnly and SameSite"}},
+        "/api/v1/auth/register": {
+            "post": {"summary": "Register an account and issue an HttpOnly SameSite session"}},
+        "/api/v1/auth/login": {
+            "post": {"summary": "Authenticate and issue an HttpOnly SameSite session"}},
+        "/api/v1/auth/logout": {
+            "post": {"summary": "Revoke the authenticated session; CSRF required"}},
+        "/api/v1/auth/password": {
+            "post": {"summary": "Change the authenticated user's password; CSRF required"}},
+        "/api/v1/auth/email": {
+            "post": {"summary": "Change the authenticated user's email; CSRF required"}},
+        "/api/v1/auth/profile": {
+            "patch": {"summary": "Update the authenticated user's profile; CSRF required"}},
+        "/api/v1/auth/preferences": {
+            "patch": {"summary": "Update the authenticated user's preferences; CSRF required"}},
+        "/api/v1/auth/account": {
+            "delete": {"summary": "Delete the authenticated account; CSRF required"}},
         "/api/v1/leads": {
             "get": {"summary": "List the authenticated user's saved leads; owner isolation enforced"},
             "post": {"summary": "Save leads for the authenticated user; CSRF required"},

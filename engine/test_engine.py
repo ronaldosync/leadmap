@@ -462,11 +462,25 @@ class LeadMapIntegration(unittest.TestCase):
 
     def test_openapi_documents_auth_and_saved_leads(self):
         paths = serve.OPENAPI["paths"]
-        self.assertIn("/api/v1/auth/*", paths)
+        auth_methods = {
+            "/api/v1/auth/me": "get",
+            "/api/v1/auth/register": "post",
+            "/api/v1/auth/login": "post",
+            "/api/v1/auth/logout": "post",
+            "/api/v1/auth/password": "post",
+            "/api/v1/auth/email": "post",
+            "/api/v1/auth/profile": "patch",
+            "/api/v1/auth/preferences": "patch",
+            "/api/v1/auth/account": "delete",
+        }
+        self.assertNotIn("/api/v1/auth/*", paths)
+        for path, method in auth_methods.items():
+            self.assertIn(path, paths)
+            self.assertIn(method, paths[path])
+            self.assertRegex(paths[path][method]["summary"], r"auth|CSRF|session", re.I)
         self.assertIn("/api/v1/leads", paths)
         self.assertIn("/api/v1/leads/download", paths)
         self.assertIn("/api/v1/leads/{id}", paths)
-        self.assertRegex(paths["/api/v1/auth/*"]["post"]["summary"], r"auth|CSRF", re.I)
         self.assertRegex(paths["/api/v1/leads"]["post"]["summary"], r"auth|CSRF|owner", re.I)
         self.assertRegex(paths["/api/v1/leads/download"]["get"]["summary"], r"auth|owner", re.I)
         self.assertRegex(paths["/api/v1/leads/{id}"]["delete"]["summary"], r"auth|CSRF|owner", re.I)
