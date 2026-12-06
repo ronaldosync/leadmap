@@ -505,12 +505,28 @@ class Api(Server):
         code, body, r = self.call("GET", "/")
         csp = r.getheader("Content-Security-Policy")
         nonce = re.search(r"'nonce-([^']+)'", csp).group(1)
-        self.assertIn(f'<script nonce="{nonce}">', body.decode())
-        self.assertIn("github.com/Mahanaicoach/google-maps-scraper-kit", body.decode())
+        page = body.decode()
+        self.assertIn(f'<script nonce="{nonce}">', page)
+        self.assertEqual(page.count('<style'), 1)
+        self.assertEqual(page.count('</style>'), 1)
+        styles = re.findall(r'<style nonce="([^"]+)">(.*?)</style>', page, re.S)
+        self.assertEqual(len(styles), 1)
+        self.assertTrue(all(n == nonce for n, _ in styles))
+        for _, css in styles:
+            self.assertNotIn('{{', css)
+            self.assertNotIn('}}', css)
+        self.assertIn('body {', styles[0][1])
+        self.assertIn('.shell {', styles[0][1])
+        self.assertIn('</style></head><body>\n<div class="shell">', page)
+        self.assertNotIn('</style></head><body>\n<!--', page)
+        self.assertNotIn('<!--\n\n:root', page)  # no stale dashboard template can comment out the live page
+        self.assertIn('<div class="shell">', page)
+        self.assertIn('</div>\n\n<!-- MODAL DE DETALHES DO JOB -->', page)  # shell closes before the modal
+        self.assertIn("github.com/Mahanaicoach/google-maps-scraper-kit", page)
         self.assertIn("frame-ancestors 'none'", csp)
-        # sponsors.json from raw.githubusercontent.com and the latest release from api.github.com, nothing else
+        # The dashboard only connects to the pinned category source and latest-release metadata.
         self.assertIn("connect-src 'self' https://raw.githubusercontent.com https://api.github.com;", csp)
-        self.assertIn("assets/sponsors/sponsors.json", body.decode())
+        self.assertNotIn("assets/sponsors/sponsors.json", body.decode())
         self.assertIn("/releases/latest", body.decode())
         self.assertNotRegex(body.decode(), r"\{[a-z_]+\}")  # every placeholder filled
         code, body, _ = self.call("GET", "/api/openapi.json")
@@ -1304,25 +1320,104 @@ class ApiP3(Server):
         # preset only: Enter in a box never submits; text not in a list is refused; each type is searched in
         # each city, one job per city centred on it; downloads are named after the search; local times; a favicon
         for rule in ("} else if (ev.key === 'Enter') {  // never submits the form", "if (active >= 0) pick(active);",
-                     "is not in the list", "is not picked yet", "whats.map(w => w + ' in ' + c.label)",
+                     "não está na lista", "ainda não foi selecionado", "whats.map(w => w + ' in ' + c.label)",
                      "lat: c.lat, lon: c.lon", "for (const c of wheres)", "'/api/v1/cities?q=' + encodeURIComponent(q)",
                      "stale = true", "!stale) say("):  # Enter picks nothing while a lookup for newer text is pending
             self.assertIn(rule, ui)
         for gone in ('id="keywords"', 'id="coords"', 'id="kwpick"', "<datalist", "Start anyway"):
             self.assertNotIn(gone, ui)
         self.assertIn("a.download = fileName(j) + (fmt === 'leads' ? '-leads.csv' : '.' + fmt)", ui)
-        self.assertIn("button(row, 'Leads CSV', () => download(j, 'leads'))", ui)
+        self.assertNotIn("download(j, 'leads')", ui)
+        self.assertNotIn('Leads CSV', ui)
+        self.assertNotIn('CSV Completo', ui)
+        self.assertNotIn('id="dt-dl-leads"', ui)
+        self.assertNotIn('id="dt-dl-json"', ui)
+        self.assertNotIn('Salvar todos na conta', ui)
+        self.assertNotIn("'Leads Salvos (' + savedLeads.length + ')'", ui)
+        self.assertIn("'Leads Salvos'", ui)
+        self.assertIn('id="tab-radar"', ui)
+        self.assertIn('id="tab-site"', ui)
+        self.assertIn('id="view-site" hidden', ui)
+        self.assertIn('id="header-tab-radar"', ui)
+        self.assertIn('id="header-tab-site"', ui)
+        self.assertIn('Leads', ui)
+        self.assertIn('id="job-modal"', ui)
+        self.assertIn('id="auth"', ui)
+        self.assertIn('id="view-conta"', ui)
+        self.assertIn('/api/v1/auth/me', ui)
+        self.assertIn('/api/v1/auth/login', ui)
+        self.assertIn('/api/v1/auth/register', ui)
+        self.assertIn('/api/v1/leads', ui)
+        self.assertNotIn('Salvar todos na conta', ui)
+        self.assertNotIn('rl_users', ui)
+        self.assertNotIn('rl_saved', ui)
+        root_code, root_body, root_response = self.call("GET", "/")
+        self.assertEqual(root_code, 200)
+        self.assertIn('img-src \'self\' data: https:', root_response.getheader("Content-Security-Policy"))
+        self.assertNotIn('href="/api/docs"', ui)
+        self.assertNotIn('M14.5 2H6', ui)
+        for token in (
+            '--bg: #070707', '--surface: #141414', '--surface-2: #1E1E1E',
+            '--border: #2A2A2A', '--ink: #F3F3F3', '--accent: #C9F53B',
+            '--bad: #FF5A4F', 'Urbanist', 'prefers-reduced-motion: reduce',
+        ):
+            self.assertIn(token, ui)
+        self.assertNotIn('--violet:', ui)
+        self.assertNotIn('#E2A15A', ui)
+        self.assertNotIn('radial-gradient(880px 380px', ui)
+        self.assertIn('class="radar-title"', ui)
+        self.assertIn('class="avatar"', ui)
+        self.assertIn('nav-tabs', ui)
+        self.assertIn('class="theme-toggle"', ui)
+        self.assertIn('grid-template-columns: repeat(3, minmax(0, 1fr))', ui)
+        self.assertIn('border-radius: 28px', ui)
+        self.assertIn("openJobModal(j)", ui)
         self.assertIn("toLocaleString", ui)
+        # The supplied Radar visual is represented by real panel controls and live-data surfaces.
+        for feature in (
+                'class="brand"', 'id="theme-light"', 'id="theme-dark"',
+                'id="origin-chart"', 'id="daily-chart"', 'id="trend-chart"',
+                'id="quality-value"', 'id="jobs-goal-fill"', 'id="jobs-goal-value"',
+                'Origem dos contatos', 'Atividade de coleta', 'Tendência',
+                'Qualidade dos leads', 'id="leads-view"', 'id="leads-body"'):
+            self.assertIn(feature, ui)
+        self.assertIn('data-theme', ui)
+        self.assertIn('function renderRadarInsights', ui)
+        # Establishment results use a visual card and a dedicated readable detail view.
+        for feature in (
+                'id="place-view"', 'id="place-title"', "gallery.id = 'place-gallery'",
+                'openPlaceView(r)', 'renderPlaceView(r)', 'parseImageList(r.images)',
+                'Ver estabelecimento', 'Galeria de fotos', 'Informações do estabelecimento',
+                'E-mail', 'Redes sociais', 'Instagram', 'Facebook', 'LinkedIn', 'TikTok',
+                'YouTube', 'Avaliações no Google', 'Ver avaliações no Google', 'Google Maps',
+                'Imagens', 'Características', 'Localização completa', 'Status', 'Horários'):
+            self.assertIn(feature, ui)
+        self.assertNotIn('Salvo na conta ✓', ui)
+        self.assertNotIn('Salvar lead na conta', ui)
+        self.assertNotIn('id="jm-dl-leads"', ui)
+        self.assertNotIn('id="jm-dl-csv"', ui)
+        self.assertNotIn('id="jm-dl-json"', ui)
+        for network in ('Instagram', 'Facebook', 'LinkedIn', 'TikTok', 'YouTube', 'X/Twitter'):
+            self.assertIn("'" + network + "'", ui)
+        self.assertIn("missing.textContent = 'Sem ' + label", ui)
+        self.assertIn("addSocialLinks(info, r)", ui)
+        self.assertIn("addLinkGroup(parent, 'Links do Google'", ui)
+        self.assertIn("addLinkGroup(parent, 'Links úteis'", ui)
+        self.assertNotIn("addLink('Abrir no Google Maps', r.link)", ui)
+        self.assertIn("addPlaceFact(facts, 'Site próprio', ownSiteStatus(r.website))", ui)
+        self.assertIn("function isSocialUrl(url)", ui)
+        self.assertIn("function ownSiteStatus(url)", ui)
+        self.assertIn("grid-template-columns: 1fr", ui)
+        self.assertIn("...(isOwnSite(r.website) ? [{label: 'Site oficial', url: r.website}] : [])", ui)
+        self.assertNotIn("addPlaceFact(facts, 'Preço'", ui)
+        self.assertNotIn('Object.entries(r)', ui)
+        self.assertIn('img', ui)
         self.assertIn('<link rel="icon" href="data:image/svg+xml,', ui)
-        # as gosom: a star button, and a sponsor box that can be closed; paid sponsors in it only when
-        # sponsors.json lists one Mahan marked "ui": true, https links only, four at most
-        self.assertIn('Star on GitHub</a>', ui)
-        self.assertIn('Sponsor on GitHub</a>', ui)
-        self.assertIn('id="sp-close"', ui)
-        self.assertIn('<div class="sp-grid" id="sp-grid" hidden>', ui)
-        for rule in ("s.ui === true", "s.url.startsWith('https://')", ".slice(0, 4)", "noopener noreferrer sponsored"):
-            self.assertIn(rule, ui)
-        self.assertNotIn(".innerHTML", ui)  # sponsor text is set as text, never parsed as HTML
+        # The dashboard intentionally has no promotional sponsor or GitHub-star blocks.
+        for promo in ('Star on GitHub', 'Sponsor on GitHub', 'Patrocinadores', 'id="sp-close"', 'id="sp-grid"',
+                      'gmskit-sponsors', 's.ui === true', 'noopener noreferrer sponsored'):
+            self.assertNotIn(promo, ui)
+        self.assertNotRegex(ui, r"(?<![A-Za-z])\.innerHTML\s*=")
         # update notice: hidden by default, filled from GitHub's latest release once a day, shown only when newer
         self.assertIn('<div class="update" id="update" role="status" hidden>', ui)
         for rule in ("gmskit-update", "api.github.com/repos/Mahanaicoach/google-maps-scraper-kit/releases/latest",
@@ -1771,6 +1866,205 @@ class AuditGuards(unittest.TestCase):
         entity[11], entity[10] = "Good place", 5  # data_id as a number raised TypeError and failed the whole batch
         self.assertEqual(details.parse_entity(entity).get("title"), "Good place")
         self.assertEqual(jobs.to_row({"title": 7, "place_id": "p", "data_id": "a\x00b"}, "kw")["data_id"], "ab")
+
+class AuthLeadsStore(Fakes):
+    def test_users_sessions_and_saved_leads_isolated_from_jobs(self):
+        u1 = self.store.create_user("  Alice@Example.COM ", "Alice", "salt1", "hash1")
+        u2 = self.store.create_user("bob@example.com", "Bob", "salt2", "hash2")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.create_user("alice@example.com", "Dup", "s", "h")
+        self.assertEqual(self.store.get_user_by_email("ALICE@example.com")["id"], u1)
+        self.assertEqual(self.store.get_user(u2)["name"], "Bob")
+
+        # Profile, prefs, password, email updates
+        up = self.store.update_user_profile(u1, "Alice Silva", "Acme", "#7be0b4", None)
+        self.assertEqual((up["name"], up["company"], up["avatar_color"]), ("Alice Silva", "Acme", "#7be0b4"))
+        up2 = self.store.update_user_prefs(u1, {"theme": "light", "max_places": 80})
+        self.assertEqual(up2["prefs"], {"theme": "light", "max_places": 80})
+        self.assertTrue(self.store.update_user_password(u1, "salt1b", "hash1b"))
+        self.assertEqual(self.store.get_user(u1)["password_hash"], "hash1b")
+        up3 = self.store.update_user_email(u1, "alice2@example.com")
+        self.assertEqual(up3["email"], "alice2@example.com")
+
+        # Sessions create / lookup / expiry / revoke
+        future = "2099-01-01T00:00:00+00:00"
+        past = "2000-01-01T00:00:00+00:00"
+        self.store.create_session(u1, "tok-hash-1", "csrf-hash-1", future)
+        self.store.create_session(u1, "tok-hash-old", "csrf-hash-old", past)
+        s = self.store.get_session("tok-hash-1", jobs.utc_now())
+        self.assertEqual((s["user_id"], s["csrf_hash"]), (u1, "csrf-hash-1"))
+        self.assertIsNone(self.store.get_session("tok-hash-old", jobs.utc_now()))
+        self.assertTrue(self.store.revoke_session("tok-hash-1"))
+        self.assertIsNone(self.store.get_session("tok-hash-1", jobs.utc_now()))
+
+        # Jobs stay separate from accounts; saving leads binds only to user_id and survives job deletion
+        jid = self.store.create("cafes", dict(GOOD))
+        row1 = jobs.to_row(place(1, phone="+55 41 9999-1111", emails="oi@biz1.com", website="https://biz1.com"), "cafes")
+        row2 = jobs.to_row(place(2, phone="+55 41 9999-2222"), "cafes")
+        res = self.store.save_leads(u1, [row1, row2], job_id=jid, job_name="cafes")
+        self.assertEqual((res["saved"], res["inserted"], res["updated"], res["total"]), (2, 2, 0, 2))
+        # Deduplication when saving the same place again for u1
+        row1_updated = dict(row1, emails="contato@biz1.com")
+        res2 = self.store.save_leads(u1, [row1_updated], job_id=jid, job_name="cafes")
+        self.assertEqual((res2["saved"], res2["inserted"], res2["updated"], res2["total"]), (1, 0, 1, 2))
+
+        u1_leads = self.store.list_saved_leads(u1)
+        self.assertEqual(len(u1_leads), 2)
+        self.assertEqual(self.store.list_saved_leads(u2), [])  # isolated per account
+        self.assertIsNone(self.store.get_saved_lead(u2, u1_leads[0]["id"]))
+        self.assertFalse(self.store.delete_saved_lead(u2, u1_leads[0]["id"]))
+
+        # Deleting the job does NOT delete u1's saved leads
+        self.assertTrue(self.store.delete(jid))
+        self.assertEqual(len(self.store.list_saved_leads(u1)), 2)
+        self.assertEqual(next(x for x in self.store.list_saved_leads(u1) if x["title"] == "Biz 1")["emails"], "contato@biz1.com")
+
+        # Clearing & deleting one lead
+        self.assertTrue(self.store.delete_saved_lead(u1, u1_leads[0]["id"]))
+        self.assertEqual(len(self.store.list_saved_leads(u1)), 1)
+        self.assertEqual(self.store.clear_saved_leads(u1), 1)
+        self.assertEqual(self.store.list_saved_leads(u1), [])
+
+        # Deleting an account deletes its sessions & saved leads, leaving jobs untouched
+        jid2 = self.store.create("dentists", dict(GOOD))
+        self.store.save_leads(u1, [row2], job_id=jid2, job_name="dentists")
+        self.store.create_session(u1, "tok-hash-2", "csrf-hash-2", future)
+        self.assertTrue(self.store.delete_user(u1))
+        self.assertIsNone(self.store.get_user(u1))
+        self.assertIsNone(self.store.get_session("tok-hash-2", jobs.utc_now()))
+        self.assertEqual(self.store.list_saved_leads(u1), [])
+        self.assertIsNotNone(self.store.get(jid2))  # job still intact
+
+
+class AuthLeadsApi(Server):
+    def cookie_val(self, resp):
+        for k, v in resp.getheaders():
+            if k.lower() == "set-cookie" and "gmskit_session=" in v:
+                return v.split("gmskit_session=", 1)[1].split(";", 1)[0], v
+        return None, ""
+
+    def auth_headers(self, cookie=None, csrf=None):
+        h = {}
+        if cookie:
+            h["Cookie"] = f"gmskit_session={cookie}"
+        if csrf:
+            h["X-CSRF-Token"] = csrf
+        return h
+
+    def test_auth_account_and_saved_leads_flow(self):
+        # Unauthenticated checks
+        self.assertEqual(self.call("GET", "/api/v1/auth/me")[0], 401)
+        self.assertEqual(self.call("GET", "/api/v1/leads")[0], 401)
+
+        # Validation & registration
+        self.assertEqual(self.call("POST", "/api/v1/auth/register", {"name": "A", "email": "bad", "password": "123"})[0], 422)
+        code, body, r = self.call("POST", "/api/v1/auth/register",
+                                   {"name": "Alice", "email": "Alice@Example.com", "password": "password123"})
+        self.assertEqual(code, 201)
+        cookie1, set_cookie = self.cookie_val(r)
+        self.assertTrue(cookie1)
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("SameSite=Lax", set_cookie)
+        reg = json.loads(body)
+        self.assertEqual(reg["user"]["email"], "alice@example.com")
+        self.assertTrue(reg["csrf_token"])
+        for secret_k in ("password_hash", "password_salt", "token_hash", "csrf_hash"):
+            self.assertNotIn(secret_k, reg["user"])
+
+        # Duplicate email rejected
+        self.assertEqual(self.call("POST", "/api/v1/auth/register",
+                                   {"name": "Alice2", "email": "alice@example.com", "password": "password123"})[0], 409)
+
+        # /me works with cookie
+        code, body, _ = self.call("GET", "/api/v1/auth/me", headers=self.auth_headers(cookie1))
+        self.assertEqual(code, 200)
+        csrf1 = json.loads(body)["csrf_token"]
+
+        # Login rotates session and invalidates old cookie if logged out; wrong login is generic 401
+        self.assertEqual(self.call("POST", "/api/v1/auth/login",
+                                   {"email": "alice@example.com", "password": "wrong"})[0], 401)
+        code, body, r2 = self.call("POST", "/api/v1/auth/login",
+                                   {"email": "alice@example.com", "password": "password123"},
+                                   headers=self.auth_headers(cookie1))
+        self.assertEqual(code, 200)
+        cookie2, _ = self.cookie_val(r2)
+        self.assertNotEqual(cookie1, cookie2)
+        self.assertEqual(self.call("GET", "/api/v1/auth/me", headers=self.auth_headers(cookie1))[0], 401)
+        csrf2 = json.loads(body)["csrf_token"]
+
+        # CSRF required on mutations
+        self.assertEqual(self.call("POST", "/api/v1/auth/logout", {}, headers=self.auth_headers(cookie2))[0], 403)
+        self.assertEqual(self.call("POST", "/api/v1/auth/logout", {}, headers=self.auth_headers(cookie2, "bad"))[0], 403)
+
+        # Profile, prefs, password, email
+        code, body, _ = self.call("PATCH", "/api/v1/auth/profile",
+                                  {"name": "Alice Nova", "company": "Studio", "avatar_color": "#7be0b4"},
+                                  headers=self.auth_headers(cookie2, csrf2))
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["user"]["company"], "Studio")
+        code, body, _ = self.call("PATCH", "/api/v1/auth/preferences",
+                                  {"theme": "light", "max_places": 120},
+                                  headers=self.auth_headers(cookie2, csrf2))
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["user"]["prefs"], {"theme": "light", "max_places": 120})
+        self.assertEqual(self.call("POST", "/api/v1/auth/password",
+                                   {"current_password": "wrong", "new_password": "newpassword123"},
+                                   headers=self.auth_headers(cookie2, csrf2))[0], 401)
+        self.assertEqual(self.call("POST", "/api/v1/auth/password",
+                                   {"current_password": "password123", "new_password": "newpassword123"},
+                                   headers=self.auth_headers(cookie2, csrf2))[0], 200)
+        self.assertEqual(self.call("POST", "/api/v1/auth/email",
+                                   {"new_email": "alice.new@example.com", "current_password": "newpassword123"},
+                                   headers=self.auth_headers(cookie2, csrf2))[0], 200)
+
+        # Create a job and save leads into Alice's account
+        code, body, _ = self.call("POST", "/api/v1/jobs", GOOD)
+        self.assertEqual(code, 201)
+        jid = json.loads(body)["id"]
+        lead_row = jobs.to_row(place(1, phone="+55 41 9999-0001", emails="contato@biz1.com", website="https://biz1.com"), "cafes")
+        self.assertEqual(self.call("POST", "/api/v1/leads", {"leads": [lead_row]},
+                                   headers=self.auth_headers(cookie2))[0], 403)
+        code, body, _ = self.call("POST", "/api/v1/leads", {"job_id": jid, "job_name": "t", "leads": [lead_row]},
+                                  headers=self.auth_headers(cookie2, csrf2))
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["total"], 1)
+
+        # Register user B and verify isolation
+        code, body, r_b = self.call("POST", "/api/v1/auth/register",
+                                     {"name": "Bob", "email": "bob@example.com", "password": "password123"})
+        self.assertEqual(code, 201)
+        cookie_b, _ = self.cookie_val(r_b)
+        csrf_b = json.loads(body)["csrf_token"]
+        self.assertEqual(json.loads(self.call("GET", "/api/v1/leads", headers=self.auth_headers(cookie_b))[1])["leads"], [])
+        alice_leads = json.loads(self.call("GET", "/api/v1/leads", headers=self.auth_headers(cookie2))[1])["leads"]
+        self.assertEqual(len(alice_leads), 1)
+        lid = alice_leads[0]["id"]
+        self.assertEqual(self.call("DELETE", f"/api/v1/leads/{lid}", headers=self.auth_headers(cookie_b, csrf_b))[0], 404)
+
+        # Deleting the job keeps Alice's saved lead intact; downloads work
+        self.assertEqual(self.call("DELETE", f"/api/v1/jobs/{jid}")[0], 200)
+        self.assertEqual(len(json.loads(self.call("GET", "/api/v1/leads", headers=self.auth_headers(cookie2))[1])["leads"]), 1)
+        code, csv_body, _ = self.call("GET", "/api/v1/leads/download?format=leads", headers=self.auth_headers(cookie2))
+        self.assertEqual(code, 200)
+        self.assertIn(b"contato@biz1.com", csv_body)
+        code, json_body, _ = self.call("GET", "/api/v1/leads/download?format=json", headers=self.auth_headers(cookie2))
+        self.assertEqual(code, 200)
+        self.assertEqual(len(json.loads(json_body)), 1)
+
+        # Logout revokes session
+        self.assertEqual(self.call("POST", "/api/v1/auth/logout", {}, headers=self.auth_headers(cookie2, csrf2))[0], 200)
+        self.assertEqual(self.call("GET", "/api/v1/auth/me", headers=self.auth_headers(cookie2))[0], 401)
+
+        # Login with updated email and password, then delete account
+        code, body, r3 = self.call("POST", "/api/v1/auth/login",
+                                   {"email": "alice.new@example.com", "password": "newpassword123"})
+        self.assertEqual(code, 200)
+        cookie3, _ = self.cookie_val(r3)
+        csrf3 = json.loads(body)["csrf_token"]
+        self.assertEqual(self.call("DELETE", "/api/v1/auth/account", {"password": "newpassword123"},
+                                   headers=self.auth_headers(cookie3, csrf3))[0], 200)
+        self.assertEqual(self.call("GET", "/api/v1/auth/me", headers=self.auth_headers(cookie3))[0], 401)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
