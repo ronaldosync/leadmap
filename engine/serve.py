@@ -15,8 +15,10 @@ Google Maps, for email or socials jobs to the businesses' own websites, and for 
 to Google's public DNS (dns.google), nothing else.
 Standard library only.
 """
-import argparse, csv, gzip, hmac, html, io, json, os, re, secrets, signal, socket, socketserver, sqlite3, sys, threading, unicodedata, zlib
+import argparse, base64, csv, gzip, hashlib, hmac, html, io, json, os, re, secrets, signal, socket, socketserver, sqlite3, sys, threading, time, unicodedata, zlib
 import urllib.parse
+from datetime import datetime, timedelta, timezone
+from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -31,9 +33,6 @@ for _stream in (sys.stdout, sys.stderr):  # ✓ and accented names on a Windows 
 VERSION = "2.5.2"
 MARK = f"gmskit-engine/{VERSION}"  # X-Engine header: tells scripts/engine.py this engine from others
 REPO = "https://github.com/Mahanaicoach/google-maps-scraper-kit"
-# The web UI's sponsor box: the browser reads this static file from GitHub (cached a day, no
-# tracking), so the sponsors it lists change without anyone updating their copy of the kit.
-SPONSORS = "https://raw.githubusercontent.com/Mahanaicoach/google-maps-scraper-kit/master/assets/sponsors/sponsors.json"
 # The web UI's update notice: the browser asks GitHub for the kit's latest release once a day (a
 # public JSON endpoint, nothing about the user in the request) and shows a line when it is newer
 # than this copy. Nothing updates itself: the line says to run scripts/update.sh.
@@ -42,10 +41,10 @@ RELEASES = "https://api.github.com/repos/Mahanaicoach/google-maps-scraper-kit/re
 # place that does not exist: presets/business-types.json (hand-picked; add a niche there) and
 # presets/cities.tsv.gz (GeoNames cities1000, CC BY 4.0: name, region, country code, lat, lon, biggest first).
 # What also offers Google Business Profile's category names (4,053, US English) from
-# lobstrio/google-business-categories, pinned to one commit. The browser loads that list from GitHub,
-# like the sponsor box; the kit ships no copy, because that repository has no licence file.
+# a pinned GitHub commit, cached by the browser for 30 days.
 CATEGORIES = ("https://raw.githubusercontent.com/lobstrio/google-business-categories/"
               "4ee1c4788d07c812a32986177c2a51c28957062f/data/google-business-categories.txt")
+
 PRESETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "presets")
 
 
@@ -72,9 +71,128 @@ LOCAL = r"(localhost|127\.0\.0\.1|\[::1\])"
 HOST_OK = re.compile(rf"^{LOCAL}(:\d{{1,5}})?$", re.I)
 ORIGIN_OK = re.compile(rf"^https?://{LOCAL}(:\d{{1,5}})?$", re.I)
 JOB_PATH = re.compile(r"^/api/v1/jobs/([0-9a-f-]{36})(/download)?$")
+LEAD_PATH = re.compile(r"^/api/v1/leads/([0-9a-f-]{36})$")
 JOB_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _log_lock = threading.Lock()
 _REPLIED = object()  # body() answered the request itself (a bad body)
+
+PBKDF2_ITERS = 150_000
+SESSION_COOKIE = "gmskit_session"
+SESSION_DAYS = 30
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+AVATAR_DATA_RE = re.compile(r"^data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$")
+AVATAR_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3,8}$")
+_auth_lock = threading.Lock()
+_login_fails = {}
+
+
+def hash_password(password):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERS)
+    return base64.b64encode(salt).decode("ascii"), base64.b64encode(digest).decode("ascii")
+
+
+def verify_password(password, salt_b64, digest_b64):
+    try:
+        salt = base64.b64decode(salt_b64.encode("ascii"), validate=True)
+        expected = base64.b64decode(digest_b64.encode("ascii"), validate=True)
+    except (ValueError, TypeError):
+        return False
+    got = hashlib.pbkdf2_hmac("sha256", str(password or "").encode("utf-8"), salt, PBKDF2_ITERS)
+    return hmac.compare_digest(got, expected)
+
+
+def hash_token(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def session_csrf(store, token_hash):
+    return hmac.new(store.csrf_secret(), token_hash.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def validate_email(value):
+    email = str(value or "").strip().casefold()
+    if not email or len(email) > 254 or not EMAIL_RE.match(email):
+        raise ValueError("digite um e-mail válido")
+    return email
+
+
+def validate_name(value):
+    name = str(value or "").strip()
+    if len(name) < 2 or len(name) > 100:
+        raise ValueError("o nome precisa ter entre 2 e 100 caracteres")
+    return name
+
+
+def validate_password(value):
+    if not isinstance(value, str) or len(value) < 8 or len(value) > 200:
+        raise ValueError("a senha precisa ter pelo menos 8 caracteres")
+    return value
+
+
+def validate_avatar_color(value):
+    c = str(value or "").strip()
+    if not c:
+        return ""
+    if not AVATAR_COLOR_RE.match(c):
+        raise ValueError("cor de avatar inválida")
+    return c
+
+
+def validate_avatar_photo(value):
+    if value is None:
+        return None
+    photo = str(value).strip()
+    if not photo:
+        return ""
+    if len(photo) > 350_000 or not AVATAR_DATA_RE.match(photo):
+        raise ValueError("foto de avatar inválida")
+    return photo
+
+
+def validate_prefs(value):
+    if not isinstance(value, dict):
+        raise ValueError("preferências inválidas")
+    theme = str(value.get("theme", "dark")).strip().lower()
+    if theme not in ("dark", "light", "system"):
+        raise ValueError("tema inválido")
+    out = {"theme": theme}
+    if "max_places" in value:
+        raw_max = value["max_places"]
+        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or not 5 <= raw_max <= 500:
+            raise ValueError("máximo de lugares deve ficar entre 5 e 500")
+        out["max_places"] = raw_max
+    if "depth" in value:
+        raw_depth = value["depth"]
+        if isinstance(raw_depth, bool) or not isinstance(raw_depth, int) or not 1 <= raw_depth <= 1000:
+            raise ValueError("profundidade deve ficar entre 1 e 1000")
+        out["depth"] = raw_depth
+    return out
+
+
+def login_locked_seconds(key):
+    with _auth_lock:
+        cnt, until = _login_fails.get(key, (0, 0.0))
+        rem = until - time.monotonic()
+        return max(0, int(rem + 0.999)) if rem > 0 else 0
+
+
+def record_login_fail(key):
+    with _auth_lock:
+        cnt, until = _login_fails.get(key, (0, 0.0))
+        if until and time.monotonic() >= until:
+            cnt = 0
+        cnt += 1
+        if cnt >= 5:
+            _login_fails[key] = (0, time.monotonic() + 30.0)
+            return 30
+        _login_fails[key] = (cnt, 0.0)
+        return 0
+
+
+def clear_login_fail(key):
+    with _auth_lock:
+        _login_fails.pop(key, None)
 
 
 def file_name(job, jid):
@@ -194,6 +312,32 @@ OPENAPI = {
                             "it is), download the CSV or JSON. A job the engine was stopped in the middle of "
                             f"resumes from its last finished keyword on the next start. Source and docs: {REPO}"},
     "paths": {
+        "/api/v1/auth/me": {
+            "get": {"summary": "Return the authenticated user and CSRF token; session is HttpOnly and SameSite"}},
+        "/api/v1/auth/register": {
+            "post": {"summary": "Register an account and issue an HttpOnly SameSite session"}},
+        "/api/v1/auth/login": {
+            "post": {"summary": "Authenticate and issue an HttpOnly SameSite session"}},
+        "/api/v1/auth/logout": {
+            "post": {"summary": "Revoke the authenticated session; CSRF required"}},
+        "/api/v1/auth/password": {
+            "post": {"summary": "Change the authenticated user's password; CSRF required"}},
+        "/api/v1/auth/email": {
+            "post": {"summary": "Change the authenticated user's email; CSRF required"}},
+        "/api/v1/auth/profile": {
+            "patch": {"summary": "Update the authenticated user's profile; CSRF required"}},
+        "/api/v1/auth/preferences": {
+            "patch": {"summary": "Update the authenticated user's preferences; CSRF required"}},
+        "/api/v1/auth/account": {
+            "delete": {"summary": "Delete the authenticated account; CSRF required"}},
+        "/api/v1/leads": {
+            "get": {"summary": "List the authenticated user's saved leads; owner isolation enforced"},
+            "post": {"summary": "Save leads for the authenticated user; CSRF required"},
+            "delete": {"summary": "Delete the authenticated user's saved leads; CSRF required"}},
+        "/api/v1/leads/download": {
+            "get": {"summary": "Download the authenticated user's saved leads; owner isolation enforced"}},
+        "/api/v1/leads/{id}": {
+            "delete": {"summary": "Delete one saved lead owned by the authenticated user; CSRF required"}},
         "/api/v1/jobs": {
             "get": {"summary": "List jobs, newest first (null when there are none)"},
             "post": {"summary": "Create a job; returns 201 {\"id\": \"<uuid>\"}, or 422 {\"code\", \"message\"}",
@@ -220,324 +364,1871 @@ OPENAPI = {
 def docs_page(nonce):
     """/api/docs: OPENAPI as a plain HTML page (no scripts, nothing loaded from elsewhere)."""
     e = html.escape
-    out = [f"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-           "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Engine API</title>"
-           f"<style nonce=\"{nonce}\">:root {{ color-scheme: light dark; }} body {{ margin: 0 auto; max-width: 960px; "
-           "padding: 16px; font: 15px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; }} code {{ font-size: .95em; }} "
-           "table {{ width: 100%; border-collapse: collapse; }} th, td {{ text-align: left; vertical-align: top; "
-           "padding: 4px 6px; border-bottom: 1px solid #8884; }} .m {{ font-weight: 600; }}</style></head><body>",
-           f"<h1>{e(OPENAPI['info']['title'])} {e(VERSION)}</h1><p>{e(OPENAPI['info']['description'])}</p>",
-           "<p><a href=\"/\">Web UI</a> · <a href=\"/api/openapi.json\">OpenAPI JSON</a> · "
-           "With SCRAPER_API_KEY set, send it as an <code>X-API-Key</code> header.</p>"]
+    out = [f"<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">"
+           "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Documentação da API · Google Maps Scraper Kit</title>"
+           f"<style nonce=\"{nonce}\">:root {{ color-scheme: dark; }} * {{ box-sizing: border-box; }} "
+           "body {{ margin: 0 auto; max-width: 960px; padding: 28px 20px 60px; background: radial-gradient(700px 260px at 50% 0%, rgba(64,110,255,.22), transparent 65%), #0E0E0E; "
+           "color: #F3F4F6; font: 15px/1.55 'Inter Tight', Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }} "
+           "a {{ color: #7EA6FF; text-decoration: none; }} a:hover {{ text-decoration: underline; }} "
+           "h1 {{ margin: 0 0 8px; font-size: 1.75rem; font-weight: 600; letter-spacing: -.02em; }} "
+           ".ver {{ color: #8C8C8C; font-weight: 500; }} "
+           "h2 {{ margin: 28px 0 8px; font-size: 1.05rem; font-weight: 600; display: flex; align-items: center; gap: 8px; }} "
+           "p {{ color: #A1A7B3; margin: 6px 0 14px; }} code {{ font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: .9em; color: #DCE5FF; }} "
+           ".card {{ background: #151515; border: 1px solid #262834; border-radius: 14px; padding: 14px 16px; margin-bottom: 14px; }} "
+           "table {{ width: 100%; border-collapse: collapse; margin-top: 8px; }} th, td {{ text-align: left; vertical-align: top; "
+           "padding: 8px 10px; border-bottom: 1px solid #242632; font-size: .9rem; }} th {{ color: #8C8C8C; font-size: .78rem; text-transform: uppercase; letter-spacing: .06em; }} "
+           ".m {{ display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: .75rem; font-weight: 600; background: rgba(47,107,255,.18); color: #9DBBFF; border: 1px solid rgba(47,107,255,.4); }}</style></head><body>",
+           f"<h1>{e(OPENAPI['info']['title'])} <span class=\"ver\">v{e(VERSION)}</span></h1>"
+           f"<p>{e(OPENAPI['info']['description'])}</p>",
+           "<p><a href=\"/\">← Voltar ao Painel</a> · <a href=\"/api/openapi.json\">OpenAPI JSON</a> · "
+           "Quando <code>SCRAPER_API_KEY</code> estiver definida, envie no cabeçalho <code>X-API-Key</code>.</p>"]
     for path, ops in OPENAPI["paths"].items():
         for method, op in ops.items():
-            out.append(f"<h2><span class=\"m\">{e(method.upper())}</span> <code>{e(path)}</code></h2><p>{e(op['summary'])}</p>")
+            out.append(f"<div class=\"card\"><h2><span class=\"m\">{e(method.upper())}</span> <code>{e(path)}</code></h2><p>{e(op['summary'])}</p>")
             schema = op.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema")
             if schema:
-                out.append("<table><tr><th>Field</th><th>Type</th><th>Required</th><th>Meaning</th></tr>")
+                out.append("<table><tr><th>Campo</th><th>Tipo</th><th>Obrigatório</th><th>Descrição</th></tr>")
                 for name, prop in schema["properties"].items():
                     out.append(f"<tr><td><code>{e(name)}</code></td><td>{e(prop['type'])}</td>"
-                               f"<td>{'yes' if name in schema['required'] else ''}</td>"
+                               f"<td>{'sim' if name in schema['required'] else ''}</td>"
                                f"<td>{e(prop.get('description', ''))}</td></tr>")
                 out.append("</table>")
+            out.append("</div>")
     out.append("</body></html>")
     return "".join(out)
 
 
 PAGE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Google Maps Scraper Kit</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27%3E%3Cpath fill=%27%230b7a5b%27 d=%27M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7zm0 9.5a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5z%27/%3E%3C/svg%3E">
+<html lang="pt-BR" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Radar de Leads · Google Maps Scraper Kit</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27%3E%3Crect width=%2724%27 height=%2724%27 rx=%278%27 fill=%27%23c9f53b%27/%3E%3Cpath fill=%27%230d0d0d%27 d=%27M12 4a6 6 0 0 0-6 6c0 4.3 6 10 6 10s6-5.7 6-10a6 6 0 0 0-6-6zm0 8a2 2 0 1 1 0-4 2 2 0 0 1 0 4z%27/%3E%3C/svg%3E">
 <style nonce="{nonce}">
-:root {{ color-scheme: light dark; --paper: #f5f3ee; --sheet: #fffdf8; --ink: #17191c; --soft: #5b5f66; --rule: #dcd8ce;
-  --go: #0b7a5b; --go-ink: #fff; --ring: #2f8f73; --bad: #b42318; --tag: #8a5a00; --alt: #3d5a80; --star: #f1c21b; --heart: #ea4aaa;
-  --serif: ui-serif, "New York", Charter, "Iowan Old Style", Georgia, serif;
-  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }}
-@media (prefers-color-scheme: dark) {{ :root {{ --paper: #111312; --sheet: #181b19; --ink: #ebe8e1; --soft: #a3a69f;
-  --rule: #2c312d; --go: #46c49a; --go-ink: #0b1410; --ring: #7fdcbc; --bad: #ff8a7a; --tag: #e7b45a; --alt: #8fb3de; --star: #9a6700; --heart: #bf3989; }} }}
+:root {{
+  color-scheme: dark;
+  --bg: #0D141B;
+  --surface: #151E26;
+  --surface-2: #1D2A33;
+  --surface-3: #24343D;
+  --border: #30414B;
+  --border-soft: rgba(242, 240, 233, .10);
+  --ink: #F2F0E9;
+  --ink-soft: #A8B0B2;
+  --ink-muted: #758187;
+  --accent: #C9F53B;
+  --ok: #88B99A;
+  --bad: #E87870;
+  --warn: #C9F53B;
+  --ring: rgba(201, 245, 59, .55);
+  --sans: 'Urbanist', 'Segoe UI', system-ui, sans-serif;
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+}}
 * {{ box-sizing: border-box; }}
-body {{ margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.5 var(--sans); }}
-main {{ max-width: 860px; margin: 0 auto; padding: 0 20px 64px; }}
-a {{ color: inherit; text-underline-offset: 3px; }} a:hover {{ color: var(--go); }}
-.top {{ display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 16px;
-  padding: 28px 0 14px; border-bottom: 2px solid var(--ink); }}
-h1 {{ margin: 0; font: 600 1.6rem/1.2 var(--serif); letter-spacing: -.01em; }}
-.top nav {{ display: flex; gap: 16px; font-size: .9rem; color: var(--soft); }}
-.mono {{ font-family: var(--mono); font-size: .85em; }} .soft {{ color: var(--soft); font-size: .875rem; }}
-.update {{ margin-top: 14px; padding: 10px 14px; border: 1px solid var(--rule); border-radius: 10px; background: var(--sheet); font-size: .9rem; }}
-.update code {{ font-size: .85rem; }}
-.stars {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding-top: 16px; color: var(--soft); font-size: .9rem; }}
-.gh {{ display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 8px 14px; border-radius: 8px;
-  color: var(--paper); background: var(--ink); font-size: .9rem; font-weight: 600; text-decoration: none; transition: filter .15s; }}
-.gh:hover {{ color: var(--paper); filter: brightness(1.3); }} .gh .star {{ color: var(--star); }} .gh .heart {{ color: var(--heart); }}
-.sponsors {{ position: relative; margin-top: 16px; padding: 16px 16px 14px; background: var(--sheet);
-  border: 1px solid var(--rule); border-radius: 12px; }}
-.sp-close {{ position: absolute; top: 6px; right: 6px; min-height: 36px; width: 36px; padding: 0; border: 0;
-  background: transparent; color: var(--soft); font-size: 1.3rem; line-height: 1; }}
-.sp-close:hover {{ color: var(--ink); }}
-.sp-head {{ margin: 0 40px 4px 0; color: var(--soft); font-size: .85rem; }}
-.sp-ask {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 12px 0 0; padding-top: 12px;
-  border-top: 1px solid var(--rule); color: var(--soft); font-size: .9rem; }}
-.sp-grid[hidden] + .sp-ask {{ margin: 0; padding: 0 40px 0 0; border: 0; }}  /* no paid sponsor loaded: the ask alone */
-.sp-grid {{ display: grid; gap: 4px 16px; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); }}
-.sp {{ display: flex; align-items: center; gap: 14px; min-height: 64px; padding: 10px; margin: 0 -10px; color: var(--ink);
-  text-decoration: none; border-radius: 10px; transition: background-color .15s; }}
-.sp:hover {{ color: var(--ink); background: var(--paper); }}
-.sp-mark {{ flex: none; display: grid; place-items: center; width: 42px; height: 42px; border-radius: 10px;
-  color: var(--sheet); background: var(--brand, var(--go)); font: 700 1.15rem/1 var(--serif); }}
-.sp:nth-child(2) .sp-mark {{ background: var(--brand, var(--ink)); }} .sp:nth-child(3) .sp-mark {{ background: var(--brand, var(--tag)); }}
-.sp:nth-child(4) .sp-mark {{ background: var(--brand, var(--alt)); }}  /* neutral per tile, never a guessed brand colour */
-.sp-body {{ display: grid; gap: 2px; min-width: 0; }} .sp-body b {{ font: 600 1.02rem/1.25 var(--serif); }}
-.sp-line {{ display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
-  color: var(--soft); font-size: .85rem; line-height: 1.4; }}
-.sp-go {{ flex: none; margin-left: auto; color: var(--soft); transition: transform .15s, color .15s; }}
-.sp:hover .sp-go {{ color: var(--go); transform: translate(2px, -2px); }}
-h2 {{ margin: 0 0 12px; font: 600 1.15rem/1.3 var(--serif); }}
-section {{ padding: 28px 0 0; }}
-form {{ display: grid; gap: 14px; }}
-.sr {{ position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }}
-.ww {{ display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }}
-.pick {{ display: grid; gap: 6px; align-content: start; }}
-.search {{ display: flex; align-items: center; gap: 10px; padding: 6px 14px; background: var(--sheet);
-  border: 1.5px solid var(--ink); border-radius: 14px; box-shadow: 0 1px 0 var(--rule); }}
-.search:focus-within {{ outline: 3px solid var(--ring); outline-offset: 2px; }}
-.search svg {{ flex: none; color: var(--go); }}
-.search input {{ flex: 1; padding: 0; border: 0; outline: 0; background: transparent; font-size: 1.05rem; }}
-.box {{ position: relative; }}
-.opts {{ position: absolute; z-index: 5; left: 0; right: 0; top: calc(100% + 4px); max-height: 280px; overflow-y: auto;
-  margin: 0; padding: 4px; list-style: none; background: var(--sheet); border: 1px solid var(--rule); border-radius: 10px;
-  box-shadow: 0 8px 24px rgb(0 0 0 / .14); }}
-.opts li {{ padding: 9px 10px; border-radius: 6px; cursor: pointer; }}
-.opts li:hover, .opts li[aria-selected=true] {{ background: color-mix(in srgb, var(--go) 12%, var(--sheet)); }}
-.tags:empty {{ display: none; }}
-.tag {{ min-height: 36px; padding: 6px 12px; border-color: var(--go); border-radius: 999px;
-  background: color-mix(in srgb, var(--go) 10%, var(--sheet)); }}
-.hint {{ margin: -6px 2px 0; }}
-label {{ display: grid; gap: 6px; font-size: .9rem; font-weight: 600; }}
-input {{ font: inherit; font-weight: 400; min-height: 44px; width: 100%; padding: 9px 12px; color: var(--ink);
-  background: var(--sheet); border: 1px solid var(--rule); border-radius: 8px; }}
-input:hover {{ border-color: var(--soft); }}
-input[type=number] {{ font-family: var(--mono); font-size: .95rem; }}
-textarea {{ font: inherit; }}
-.collect {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; border: 0; }}
-.collect legend {{ float: left; margin-right: 6px; padding: 12px 0; font-size: .9rem; color: var(--soft); }}
-.chip {{ display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 14px; font-weight: 500;
-  border: 1px solid var(--rule); border-radius: 999px; background: var(--sheet); cursor: pointer; transition: border-color .15s, background-color .15s; }}
-.chip:hover {{ border-color: var(--soft); }}
-.chip:has(input:checked) {{ border-color: var(--go); background: color-mix(in srgb, var(--go) 10%, var(--sheet)); }}
-.chip input {{ width: 18px; height: 18px; min-height: 0; margin: 0; accent-color: var(--go); cursor: pointer; }}
-details {{ border-top: 1px solid var(--rule); }} details:last-of-type {{ border-bottom: 1px solid var(--rule); }}
-summary {{ list-style: none; display: flex; align-items: center; justify-content: space-between; min-height: 48px;
-  font-weight: 600; cursor: pointer; }}
-summary::-webkit-details-marker {{ display: none; }}
-summary::after {{ content: "+"; font: 400 1.4rem/1 var(--mono); color: var(--soft); }}
-details[open] summary::after {{ content: "\\2212"; }}
-summary:hover {{ color: var(--go); }}
-.body {{ display: grid; gap: 12px; align-items: start; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); padding: 2px 0 18px; }}
-.body .soft {{ font-weight: 400; }} .wide {{ grid-column: 1 / -1; }}
-.body .chip {{ border-radius: 10px; font-weight: 400; }}
-.body textarea {{ min-height: 84px; padding: 9px 12px; color: var(--ink); background: var(--sheet); border: 1px solid var(--rule);
-  border-radius: 8px; font: .9rem/1.5 var(--mono); resize: vertical; }}
-.go {{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding-top: 4px; }}
-button {{ font: inherit; min-height: 40px; padding: 8px 14px; color: var(--ink); background: var(--sheet);
-  border: 1px solid var(--rule); border-radius: 8px; cursor: pointer; transition: border-color .15s, filter .15s; }}
-button:hover {{ border-color: var(--ink); }}
-.collect-choice {{ display: flex; align-items: center; gap: 6px; }}
-button.info-button {{ width: 40px; min-height: 40px; padding: 0; border-radius: 50%; font-weight: 700;
-  color: var(--soft); }}
-.info-note[popover] {{ width: min(360px, calc(100vw - 40px)); padding: 20px; border: 1px solid var(--rule);
-  border-radius: 12px; background: var(--sheet); color: var(--ink); line-height: 1.6;
-  box-shadow: 0 12px 40px #0003; }}
-.info-note p {{ margin: 8px 0 0; }}
+html, body {{ min-height: 100%; }}
+body {{
+  margin: 0;
+  background:
+    linear-gradient(rgba(201, 245, 59, .035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(201, 245, 59, .035) 1px, transparent 1px),
+    var(--bg);
+  background-size: 44px 44px;
+  background-attachment: fixed;
+  color: var(--ink);
+  font: 400 14.5px/1.5 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}}
 
-button.primary {{ min-height: 48px; padding: 10px 26px; color: var(--go-ink); background: var(--go); border-color: var(--go);
-  font-weight: 650; letter-spacing: .01em; }}
-button.primary:hover {{ filter: brightness(1.08); }} button:disabled {{ opacity: .6; cursor: progress; }}
-:focus-visible {{ outline: 3px solid var(--ring); outline-offset: 2px; }}
-#msg {{ margin: 0; min-height: 1.5em; font-size: .95rem; }} #msg.ok {{ color: var(--go); }} #msg.bad {{ color: var(--bad); }}
-table {{ width: 100%; border-collapse: collapse; }}
-th, td {{ padding: 12px 8px 12px 0; text-align: left; vertical-align: top; border-bottom: 1px solid var(--rule); }}
-th {{ padding-top: 0; color: var(--soft); font: 600 .7rem/1.4 var(--mono); letter-spacing: .1em; text-transform: uppercase;
-  border-bottom: 1.5px solid var(--ink); }}
-td.when {{ font-family: var(--mono); font-size: .85rem; color: var(--soft); white-space: nowrap; }}
-.state {{ display: flex; align-items: center; gap: 8px; font-weight: 600; }}
-.state::before {{ content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--soft); }}
-.state.ok::before {{ background: var(--go); }} .state.failed {{ color: var(--bad); }} .state.failed::before {{ background: var(--bad); }}
-.state.working::before {{ background: var(--tag); }}
-.count {{ font-family: var(--mono); font-size: .85rem; font-weight: 400; color: var(--soft); }}
-progress {{ display: block; width: 100%; max-width: 200px; height: 6px; margin-top: 8px; accent-color: var(--go); }}
-.note {{ margin-top: 4px; color: var(--soft); font-size: .85rem; }}
-.row {{ display: flex; flex-wrap: wrap; gap: 6px; }} .scroll {{ overflow-x: auto; }} [hidden] {{ display: none !important; }}
-@media (max-width: 560px) {{ h1 {{ font-size: 1.35rem; }} button.primary {{ width: 100%; }}
-  thead {{ display: none; }} tr, td {{ display: block; }} tr {{ padding: 12px 0; border-bottom: 1px solid var(--rule); }}
-  td {{ padding: 2px 0; border: 0; }} td.when {{ font-size: .8rem; }} td .row {{ margin-top: 8px; }} }}
-@media (prefers-reduced-motion: reduce) {{ * {{ transition: none !important; }} }}
-</style></head><body><main>
-<header class="top"><h1>Google Maps Scraper Kit</h1>
-<nav><span class="mono">v{version}</span><a href="/api/docs">API docs</a></nav></header>
-<div class="update" id="update" role="status" hidden><b>Kit v<span id="up-v"></span> is out</b> (this copy is v{version}).
-  <a id="up-link" href="{repo}/releases/latest" target="_blank" rel="noopener">What changed</a> &middot;
-  update with <code>bash scripts/update.sh</code>, or <code>docker compose up -d --build</code> in Docker.</div>
-<div class="stars"><a class="gh" href="{repo}" target="_blank" rel="noopener"><span class="star"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.5l2.9 6 6.6.8-4.9 4.6 1.3 6.6L12 17.2l-5.9 3.3 1.3-6.6L2.5 9.3l6.6-.8z"/></svg></span>Star on GitHub</a>
-  <span>Useful? A star helps other people find this free kit.</span></div>
-<aside class="sponsors" id="sponsors" aria-label="Sponsors"><button type="button" class="sp-close" id="sp-close"
-  aria-label="Hide sponsors">&times;</button>
-  <div class="sp-head" id="sp-head" hidden>Supported by</div><div class="sp-grid" id="sp-grid" hidden></div>
-  <p class="sp-ask"><span>Support the upkeep of this free, open-source kit.</span>
-    <a class="gh" href="https://github.com/sponsors/Mahanaicoach" target="_blank" rel="noopener"><span class="heart"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 21s-7.5-4.6-9.6-9.2C1 8.6 2.9 5 6.6 5c2.1 0 3.5 1.2 5.4 3.2C13.9 6.2 15.3 5 17.4 5 21.1 5 23 8.6 21.6 11.8 19.5 16.4 12 21 12 21z"/></svg></span>Sponsor on GitHub</a></p>
-</aside>
-<section aria-labelledby="h-new"><h2 id="h-new">New search</h2>
-<form id="f">
-  <div class="ww">
-    <div class="pick"><label for="what">What</label><div class="box">
-      <div class="search"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
-        <input id="what" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="what-opts"
-          autocomplete="off" placeholder="e.g. Dentists"></div>
-      <ul class="opts" id="what-opts" role="listbox" aria-label="Business types" hidden></ul></div>
-      <div class="row tags" id="whats"></div></div>
-    <div class="pick"><label for="where">Where</label><div class="box">
-      <div class="search"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21z"/>
-        <circle cx="12" cy="9.5" r="2.5"/></svg>
-        <input id="where" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="where-opts"
-          autocomplete="off" placeholder="e.g. Austin"></div>
-      <ul class="opts" id="where-opts" role="listbox" aria-label="Cities" hidden></ul></div>
-      <div class="row tags" id="wheres"></div></div>
+a {{ color: inherit; text-decoration: none; }}
+button, input, textarea {{ font: inherit; color: inherit; }}
+[hidden] {{ display: none !important; }}
+:focus-visible {{ outline: 2px solid var(--ring); outline-offset: 2px; }}
+
+/* App shell */
+.shell {{
+  min-height: 100dvh;
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr);
+}}
+.rail {{
+  position: sticky;
+  top: 0;
+  height: 100dvh;
+  padding: 16px 10px;
+  background: rgba(18, 18, 20, .86);
+  backdrop-filter: blur(16px);
+  border-right: 1px solid var(--border-soft);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  z-index: 20;
+}}
+.rail-logo {{
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: #FFFFFF;
+  color: #0E0E0E;
+  display: grid;
+  place-items: center;
+  margin-bottom: 10px;
+  box-shadow: 0 6px 20px rgba(255, 255, 255, .12);
+}}
+.rail-group {{
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  align-items: center;
+}}
+.rail-bottom {{ margin-top: auto; }}
+.rail-btn {{
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: #17181C;
+  border: 1px solid var(--border);
+  color: var(--ink-soft);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background .15s, color .15s, border-color .15s, box-shadow .15s;
+}}
+.rail-btn:hover {{ background: var(--surface-3); color: var(--ink); border-color: #3A3D4D; }}
+.rail-btn.active {{
+  background: var(--accent);
+  border-color: transparent;
+  color: #1B1712;
+  box-shadow: 0 6px 20px rgba(201, 245, 59, .24);
+}}
+
+.workspace {{
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 28px 36px;
+  max-width: 1440px;
+  width: 100%;
+  margin: 0 auto;
+}}
+
+/* Topbar */
+.topbar {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border-soft);
+}}
+.crumbs-wrap {{
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}}
+.brand {{
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+  font-size: 21px;
+  margin-right: auto;
+}}
+.icon-chip {{
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--ink-soft);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}}
+.icon-chip:hover {{ color: var(--ink); border-color: #3B3E4E; }}
+.crumbs {{
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  color: var(--ink-soft);
+}}
+.crumbs strong {{ color: var(--ink); font-weight: 500; }}
+.top-right {{
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}}
+.top-search {{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, .04);
+  border: 1px solid var(--border);
+  color: #C9F53B;
+  min-width: 210px;
+}}
+.top-search input {{
+  border: 0;
+  background: transparent;
+  outline: 0;
+  width: 100%;
+  font-size: 13px;
+  color: var(--ink);
+}}
+.top-search input::placeholder {{ color: #7B88A8; }}
+
+.subbar {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 0 18px;
+}}
+.segmented {{
+  display: inline-flex;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  gap: 4px;
+}}
+.seg-btn {{
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 15px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}}
+.seg-btn:hover {{ color: var(--ink); }}
+.seg-btn.active {{
+  background: #FFFFFF;
+  color: #0E0E0E;
+  font-weight: 600;
+}}
+
+.status-pill {{
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .045);
+  border: 1px solid rgba(255, 255, 255, .1);
+  font-size: 12.5px;
+  color: #DCE4FF;
+}}
+.status-dot {{
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 10px var(--accent);
+}}
+.status-count {{
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: rgba(201, 245, 59, .22);
+  border: 1px solid rgba(201, 245, 59, .45);
+  color: #C9F53B;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}}
+
+/* Update notice */
+.update {{
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(201, 245, 59, .08);
+  border: 1px solid rgba(201, 245, 59, .35);
+  font-size: 13px;
+  color: #F3F3F3;
+}}
+.update a {{ color: #C9F53B; text-decoration: underline; text-underline-offset: 3px; }}
+.update code {{ font-family: var(--mono); font-size: 12px; padding: 1px 5px; border-radius: 5px; background: rgba(0, 0, 0, .35); }}
+
+/* Radar 2-column grid */
+.radar-grid {{
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+  animation: riseIn .36s cubic-bezier(.22, .61, .36, 1) both;
+}}
+@keyframes riseIn {{
+  from {{ opacity: 0; transform: translateY(10px); }}
+  to {{ opacity: 1; transform: none; }}
+}}
+
+.panel {{
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 20px;
+}}
+.panel-glow {{
+  position: relative;
+  background: var(--surface);
+  border: 1px solid transparent;
+  background-image:
+    linear-gradient(var(--surface), var(--surface)),
+    linear-gradient(135deg, rgba(201, 245, 59, .70), rgba(190, 124, 67, .55), rgba(201, 245, 59, .24));
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, .48), 0 0 32px rgba(201, 245, 59, .08);
+}}
+
+/* Orb & Hero header */
+.radar-hero {{
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 18px;
+}}
+.orb {{
+  position: relative;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  flex: none;
+  background:
+    radial-gradient(circle at 34% 28%, rgba(255, 237, 205, .92) 0%, rgba(244, 188, 111, .72) 20%, rgba(201, 245, 59, .88) 48%, rgba(164, 96, 48, .92) 75%, #151E26 100%);
+  box-shadow:
+    inset -6px -8px 16px rgba(10, 16, 20, .75),
+    inset 4px 5px 10px rgba(255, 255, 255, .42),
+    0 0 28px rgba(201, 245, 59, .30);
+  overflow: hidden;
+}}
+.orb::after {{
+  content: "";
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: conic-gradient(from 0deg, transparent 0deg, rgba(164, 198, 255, .36) 90deg, rgba(132, 92, 255, .45) 180deg, transparent 290deg);
+  filter: blur(4px);
+  animation: orbSpin 7s linear infinite;
+}}
+@keyframes orbSpin {{ to {{ transform: rotate(360deg); }} }}
+.orb-sm {{ width: 34px; height: 34px; }}
+.radar-hero h1 {{
+  margin: 0;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -.015em;
+}}
+.radar-hero p {{
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: var(--ink-soft);
+}}
+
+/* Form controls */
+form#f {{ display: grid; gap: 14px; }}
+.ww {{
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}}
+.pick {{ display: grid; gap: 6px; align-content: start; }}
+.field-lbl {{
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #D2D6E0;
+}}
+.box {{ position: relative; }}
+.search {{
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 44px;
+  padding: 6px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  transition: border-color .15s, box-shadow .15s;
+}}
+.search:hover {{ border-color: #3A3D4D; }}
+.search:focus-within {{
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(201, 245, 59, .2);
+}}
+.search svg {{ flex: none; color: var(--accent); }}
+.search input {{
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-size: 13.5px;
+  color: var(--ink);
+}}
+.search input::placeholder {{ color: var(--ink-muted); }}
+
+.opts {{
+  position: absolute;
+  z-index: 30;
+  left: 0;
+  right: 0;
+  top: calc(100% + 5px);
+  max-height: 250px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 5px;
+  list-style: none;
+  background: #1B1C22;
+  border: 1px solid #323544;
+  border-radius: 11px;
+  box-shadow: 0 16px 36px rgba(0, 0, 0, .55);
+}}
+.opts li {{
+  padding: 8px 10px;
+  border-radius: 7px;
+  font-size: 13px;
+  cursor: pointer;
+  color: #E5E7EB;
+}}
+.opts li:hover, .opts li[aria-selected=true] {{
+  background: rgba(201, 245, 59, .2);
+  color: #FFFFFF;
+}}
+.tags {{ display: flex; flex-wrap: wrap; gap: 6px; }}
+.tags:empty {{ display: none; }}
+.tag {{
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  background: rgba(201, 245, 59, .15);
+  border: 1px solid rgba(201, 245, 59, .45);
+  color: #F3F3F3;
+  font-size: 12.5px;
+  cursor: pointer;
+}}
+.tag:hover {{ background: rgba(201, 245, 59, .26); }}
+.hint {{ margin: -4px 0 0; font-size: 12.5px; color: var(--ink-soft); }}
+
+/* Collect chips */
+.collect {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}}
+.collect legend {{
+  width: 100%;
+  margin-bottom: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #D2D6E0;
+}}
+.collect-choice {{ display: inline-flex; align-items: center; gap: 6px; }}
+.chip {{
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  color: #C7CBD6;
+  cursor: pointer;
+  transition: border-color .15s, background .15s, color .15s;
+}}
+.chip:hover {{ border-color: #3E4254; color: var(--ink); }}
+.chip:has(input:checked) {{
+  background: rgba(201, 245, 59, .14);
+  border-color: var(--accent);
+  color: #FFFFFF;
+}}
+.chip input {{
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}}
+.info-button {{
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--ink-soft);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+}}
+.info-button:hover {{ color: var(--ink); border-color: #3E4254; }}
+.info-note[popover] {{
+  width: min(360px, calc(100vw - 32px));
+  padding: 18px;
+  border: 1px solid #35384A;
+  border-radius: 14px;
+  background: #1A1B22;
+  color: var(--ink);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, .65);
+  line-height: 1.55;
+}}
+.info-note p {{ margin: 8px 0 0; color: #B4B9C7; font-size: 13px; }}
+
+/* Accordions */
+details {{ border-top: 1px solid var(--border); }}
+details:last-of-type {{ border-bottom: 1px solid var(--border); }}
+summary {{
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #DDE1EC;
+  cursor: pointer;
+}}
+summary::-webkit-details-marker {{ display: none; }}
+.sum-title {{ display: inline-flex; align-items: center; gap: 8px; }}
+.sum-title svg {{ color: var(--ink-soft); }}
+summary::after {{ content: "+"; font: 400 18px/1 var(--mono); color: var(--ink-soft); }}
+details[open] summary::after {{ content: "\\2212"; color: var(--accent); }}
+summary:hover {{ color: var(--accent); }}
+.body {{
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  padding: 4px 0 16px;
+}}
+.body label {{
+  display: grid;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #C7CBD6;
+}}
+.body input, .body textarea {{
+  width: 100%;
+  padding: 9px 11px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  color: var(--ink);
+  font-size: 13px;
+}}
+.body input[type=number] {{ font-family: var(--mono); }}
+.body textarea {{ min-height: 82px; font-family: var(--mono); font-size: 12.5px; resize: vertical; }}
+.body .wide {{ grid-column: 1 / -1; }}
+.body .chip {{ border-radius: 10px; display: flex; font-weight: 400; }}
+.soft {{ color: var(--ink-soft); font-size: 12px; font-weight: 400; }}
+.mono {{ font-family: var(--mono); }}
+.btn-compact {{ min-height: 36px; padding: 6px 14px; font-size: 13px; }}
+.foot-actions {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
+.params-title {{ margin-bottom: 6px; }}
+
+.go-row {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding-top: 4px;
+}}
+.btn-primary {{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 10px 22px;
+  border: 0;
+  border-radius: 11px;
+  background: var(--accent);
+  color: #FFFFFF;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(201, 245, 59, .32);
+  transition: filter .15s, transform .12s;
+}}
+.btn-primary:hover {{ filter: brightness(1.1); }}
+.btn-primary:active {{ transform: translateY(1px); }}
+.btn-primary:disabled {{ opacity: .6; cursor: progress; }}
+.btn-ghost {{
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: #DCE1EE;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+}}
+.btn-ghost:hover {{ border-color: #464B5E; background: #22242C; }}
+.btn-danger {{ color: var(--bad); border-color: rgba(255, 122, 122, .25); background: rgba(255, 122, 122, .06); }}
+.btn-danger:hover {{ border-color: rgba(255, 122, 122, .55); background: rgba(255, 122, 122, .14); }}
+
+#msg {{ margin: 0; font-size: 13px; }}
+#msg.ok {{ color: var(--ok); }}
+#msg.bad {{ color: var(--bad); }}
+
+.keybox {{
+  display: grid;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 11px;
+  background: rgba(201, 245, 59, .08);
+  border: 1px solid rgba(201, 245, 59, .32);
+  font-size: 12.5px;
+}}
+.keybox input {{
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}}
+
+/* Right column: KPIs & Recent Jobs */
+.right-col {{ display: grid; gap: 14px; min-width: 0; }}
+.kpis {{
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}}
+.kpi {{
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 13px 15px;
+}}
+.kpi span {{ display: block; font-size: 12px; color: var(--ink-soft); }}
+.kpi b {{ display: block; margin-top: 4px; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }}
+
+.jobs-head {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}}
+.jobs-head h2 {{ margin: 0; font-size: 16px; font-weight: 600; }}
+.job-list {{ display: grid; gap: 10px; }}
+.job-card {{
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 13px 14px;
+  display: grid;
+  gap: 9px;
+  transition: border-color .15s;
+}}
+.job-card:hover {{ border-color: #3A3F52; }}
+.job-top {{
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}}
+.job-title {{ font-weight: 600; font-size: 14px; word-break: break-word; }}
+.job-meta {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 12px;
+  color: var(--ink-soft);
+  margin-top: 4px;
+}}
+.state {{
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+  color: #D2D6E0;
+}}
+.state::before {{
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-soft);
+}}
+.state.ok {{ color: var(--ok); }}
+.state.ok::before {{ background: var(--ok); }}
+.state.failed {{ color: var(--bad); }}
+.state.failed::before {{ background: var(--bad); }}
+.state.working {{ color: #C9F53B; }}
+.state.working::before {{ background: var(--accent); box-shadow: 0 0 8px var(--accent); }}
+
+.job-actions {{
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}}
+.btn-open {{
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--accent);
+  color: #FFFFFF;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}}
+.btn-open:hover {{ filter: brightness(1.1); }}
+.btn-icon {{
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+}}
+
+progress {{
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  overflow: hidden;
+  border: 0;
+  background: #272935;
+  accent-color: var(--accent);
+}}
+progress::-webkit-progress-bar {{ background: #272935; }}
+progress::-webkit-progress-value {{ background: var(--accent); }}
+.job-err {{
+  font-size: 12px;
+  color: var(--bad);
+  background: rgba(255, 122, 122, .08);
+  border: 1px solid rgba(255, 122, 122, .22);
+  padding: 6px 9px;
+  border-radius: 8px;
+}}
+
+/* Empty Site Tab */
+.site-empty {{
+  min-height: 420px;
+  display: grid;
+  place-items: center;
+  text-align: center;
+  padding: 40px 24px;
+  animation: riseIn .3s ease both;
+}}
+.site-empty-inner {{ max-width: 420px; display: grid; gap: 12px; justify-items: center; }}
+.site-icon-box {{
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  background: rgba(201, 245, 59, .12);
+  border: 1px solid rgba(201, 245, 59, .38);
+  color: #C9F53B;
+  display: grid;
+  place-items: center;
+}}
+.site-empty h2 {{ margin: 4px 0 0; font-size: 20px; font-weight: 600; }}
+.site-empty p {{ margin: 0; font-size: 13.5px; color: var(--ink-soft); }}
+
+/* Job Detail Modal */
+.modal-backdrop {{
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  padding: 24px;
+  background: rgba(6, 7, 10, .82);
+  backdrop-filter: blur(12px);
+  overflow-y: auto;
+  display: grid;
+  place-items: start center;
+}}
+.modal {{
+  width: min(1120px, 100%);
+  margin: 12px auto 32px;
+  border-radius: 18px;
+  padding: 22px 24px;
+  background: var(--surface);
+  border: 1px solid transparent;
+  background-image:
+    linear-gradient(var(--surface), var(--surface)),
+    linear-gradient(135deg, rgba(201, 245, 59, .78), rgba(190, 124, 67, .60), rgba(201, 245, 59, .26));
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+  box-shadow: 0 28px 80px rgba(0, 0, 0, .75);
+  display: grid;
+  gap: 18px;
+}}
+.modal-head {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}}
+.modal-title-wrap {{ display: flex; align-items: center; gap: 12px; min-width: 0; }}
+.modal-title-wrap h2 {{ margin: 0; font-size: 19px; font-weight: 600; word-break: break-word; }}
+.modal-sub {{ display: flex; flex-wrap: wrap; gap: 8px 12px; margin-top: 4px; font-size: 12.5px; color: var(--ink-soft); }}
+.modal-actions {{ display: flex; flex-wrap: wrap; gap: 8px; }}
+
+.params-grid {{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}}
+.param-tile {{
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 10px 12px;
+}}
+.param-tile span {{ display: block; font-size: 11.5px; color: var(--ink-soft); }}
+.param-tile b {{ display: block; margin-top: 3px; font-size: 13px; font-weight: 500; word-break: break-word; }}
+.kw-list {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }}
+.kw-chip {{
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(201, 245, 59, .14);
+  border: 1px solid rgba(201, 245, 59, .35);
+  font-size: 12px;
+  color: #F3F3F3;
+}}
+
+.results-bar {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}}
+.results-bar h3 {{ margin: 0; font-size: 15px; font-weight: 600; }}
+.filter-box {{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: min(320px, 100%);
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}}
+.filter-box input {{
+  border: 0;
+  outline: 0;
+  background: transparent;
+  width: 100%;
+  font-size: 13px;
+}}
+.table-wrap {{
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #121317;
+}}
+table.res-table {{
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}}
+table.res-table th {{
+  text-align: left;
+  padding: 10px 12px;
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--border);
+  background: #16171C;
+  white-space: nowrap;
+}}
+table.res-table td {{
+  padding: 10px 12px;
+  border-bottom: 1px solid #1E2028;
+  vertical-align: middle;
+}}
+table.res-table tr:last-child td {{ border-bottom: 0; }}
+.res-row {{ transition: background .12s; }}
+.res-row:hover {{ background: rgba(201, 245, 59, .07); }}
+.res-sub {{ font-size: 11.5px; color: var(--ink-soft); margin-top: 2px; }}
+.res-link {{ color: #C9F53B; word-break: break-all; }}
+.res-link:hover {{ text-decoration: underline; }}
+.place-cell {{ display: flex; align-items: center; gap: 10px; min-width: 220px; }}
+.place-thumb {{ width: 52px; height: 52px; flex: none; border-radius: 10px; object-fit: cover; background: #20232d; border: 1px solid var(--border); }}
+.place-thumb-fallback {{ display: grid; place-items: center; color: #C9F53B; font-size: 18px; }}
+.place-name {{ min-width: 0; }}
+.place-name b {{ display: block; word-break: break-word; }}
+.place-actions {{ text-align: right; white-space: nowrap; }}
+.place-open {{ min-height: 30px; padding: 5px 10px; font-size: 12px; }}
+.place-view {{ display: grid; gap: 18px; }}
+.place-hero {{ display: grid; grid-template-columns: 1fr; gap: 14px; align-items: start; }}
+.place-hero:not(:has(.place-facts)) {{ grid-template-columns: 1fr; }}
+.place-intro {{ display: flex; gap: 14px; align-items: flex-start; }}
+.place-hero-thumb {{ width: 82px; height: 82px; flex: none; border-radius: 16px; object-fit: cover; background: #20232d; border: 1px solid var(--border); }}
+.place-hero h3 {{ margin: 0; font-size: 24px; line-height: 1.15; word-break: break-word; }}
+.place-hero p {{ margin: 6px 0 0; color: var(--ink-soft); font-size: 13px; }}
+.place-facts {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }}
+.place-fact {{ background: var(--surface-2); border: 1px solid var(--border); border-radius: 11px; padding: 10px 12px; }}
+.place-fact span {{ display: block; color: var(--ink-soft); font-size: 11.5px; }}
+.place-fact b {{ display: block; margin-top: 3px; font-weight: 500; word-break: break-word; }}
+.place-section {{ display: grid; gap: 9px; }}
+.place-section h3 {{ margin: 0; font-size: 14px; font-weight: 600; }}
+.place-section p {{ margin: 0; color: #D8DBE4; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }}
+.place-gallery {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }}
+.place-gallery img {{ display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 11px; border: 1px solid var(--border); background: #20232d; }}
+.place-links {{ display: flex; flex-wrap: wrap; gap: 8px; }}
+.place-links a {{ color: #C9F53B; }}
+.place-links a:hover {{ text-decoration: underline; }}
+.social-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }}
+.social-item {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; background: rgba(255,255,255,.025); }}
+.social-label {{ color: #D8DBE4; font-weight: 500; }}
+.social-missing {{ color: var(--ink-soft); font-size: 12px; }}
+.place-empty {{ color: var(--ink-soft); padding: 12px; border: 1px dashed var(--border); border-radius: 10px; }}
+.place-detail-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }}
+.place-list {{ display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }}
+.place-list li {{ color: #D8DBE4; padding: 8px 10px; border-radius: 8px; background: rgba(255,255,255,.035); word-break: break-word; }}
+.rating-row {{ display: grid; grid-template-columns: 82px 1fr 45px; align-items: center; gap: 8px; font-size: 12px; color: var(--ink-soft); }}
+.rating-track {{ height: 6px; border-radius: 99px; background: #282B35; overflow: hidden; }}
+.rating-fill {{ height: 100%; border-radius: inherit; background: linear-gradient(90deg, #A8D91E, var(--accent)); }}
+.review-card {{ padding: 11px 12px; border: 1px solid var(--border); border-radius: 10px; background: rgba(255,255,255,.025); }}
+.review-card strong {{ color: #FBBF24; }}
+.review-card p {{ margin: 5px 0 0; color: #D8DBE4; white-space: pre-wrap; }}
+.place-detail-grid > .place-section {{ min-width: 0; }}
+@media (max-width: 720px) {{
+  .place-detail-grid {{ grid-template-columns: 1fr; }}
+  .rating-row {{ grid-template-columns: 72px 1fr 38px; }}
+}}
+@media (max-width: 720px) {{
+  .place-hero {{ grid-template-columns: 1fr; }}
+  .place-facts {{ grid-template-columns: 1fr; }}
+}}
+
+/* Footer / GitHub & Sponsors */
+.foot {{
+  margin-top: 26px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border-soft);
+  display: grid;
+  gap: 14px;
+}}
+.foot-links {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--ink-soft);
+}}
+
+@media (max-width: 980px) {{
+  .radar-grid {{ grid-template-columns: 1fr; }}
+  .workspace {{ padding: 14px 16px 32px; }}
+}}
+@media (max-width: 640px) {{
+  .shell {{ grid-template-columns: 1fr; }}
+  .rail {{
+    position: static;
+    height: auto;
+    flex-direction: row;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border-soft);
+  }}
+  .rail-logo {{ margin-bottom: 0; }}
+  .rail-group {{ flex-direction: row; width: auto; }}
+  .rail-bottom {{ margin-top: 0; }}
+  .ww {{ grid-template-columns: 1fr; }}
+  .kpis {{ grid-template-columns: 1fr; }}
+  .modal-backdrop {{ padding: 10px; }}
+  .modal {{ padding: 16px; }}
+}}
+@media (prefers-reduced-motion: reduce) {{
+  .radar-grid, .site-empty {{ animation: none; }}
+  .orb::after {{ animation: none; }}
+  * {{ transition: none !important; }}
+}}
+
+/* Radar visual: compact, lime-led field console inspired by the supplied reference. */
+:root {{
+  --bg: #070707;
+  --surface: #141414;
+  --surface-2: #1E1E1E;
+  --surface-3: #252525;
+  --border: #2A2A2A;
+  --border-soft: rgba(255,255,255,.08);
+  --ink: #F3F3F3;
+  --ink-soft: #8C8C8C;
+  --ink-muted: #666;
+  --accent: #C9F53B;
+  --accent-strong: #A8D91E;
+  --accent-ink: #0D0D0D;
+  --ok: #C9F53B;
+  --bad: #FF5A4F;
+  --warn: #E6B84F;
+  --ring: rgba(201,245,59,.55);
+  --sans: 'Urbanist', 'Segoe UI', system-ui, sans-serif;
+}}
+:root[data-theme="light"] {{
+  --bg: #E8EAE1; --surface: #FFF; --surface-2: #F0F2EA; --surface-3: #E3E6DA;
+  --border: #DADDD0; --ink: #111; --ink-soft: #6C705F; --ink-muted: #8B8F83;
+  --accent: #6D9200; --accent-strong: #587800; --accent-ink: #FFF; --ok: #6D9200;
+  color-scheme: light;
+}}
+:root[data-theme="dark"] {{ color-scheme: dark; }}
+body {{ background: var(--bg); font-family: 'Urbanist', 'Segoe UI', system-ui, sans-serif; }}
+.shell {{ display: block; min-height: 100dvh; }}
+.rail {{ display: none; }}
+.workspace {{ max-width: 1360px; padding: 20px clamp(14px, 2.4vw, 36px) 32px; margin: 0 auto; }}
+.topbar {{ border-bottom: 0; padding: 0; margin-bottom: 30px; gap: 16px; }}
+.crumbs-wrap {{ gap: 12px; }}
+.brand {{ gap: 10px; }}
+.brand-mark {{ width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; background: var(--accent); color: var(--accent-ink); font-size: 18px; font-weight: 700; }}
+.brand-name {{ color: var(--ink); font-size: 21px; font-weight: 700; }}
+.crumbs {{ display: none; }}
+.crumbs-wrap::before, .crumbs-wrap::after {{ display: none; }}
+.brand .icon-chip {{ margin-left: 4px; }}
+.top-right {{ gap: 12px; flex-wrap: wrap; }}
+.header-nav {{ order: 1; }}
+.top-search {{ order: 2; min-width: 220px; border-radius: 999px; background: var(--surface); }}
+.header-nav .seg-btn {{ min-height: 34px; padding: 7px 16px; }}
+.header-nav .seg-btn.active {{ background: var(--surface-2); color: var(--ink); box-shadow: inset 0 0 0 1px var(--border); }}
+.theme-toggle {{ display: inline-flex; gap: 3px; padding: 5px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); }}
+.theme-toggle button {{ border: 0; border-radius: 999px; padding: 6px 12px; background: transparent; color: var(--ink-soft); cursor: pointer; font-size: 13px; }}
+.theme-toggle button.active {{ background: var(--surface-2); color: var(--ink); }}
+.avatar {{ width: 42px; height: 42px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), #7BE0B4); color: var(--accent-ink); display: grid; place-items: center; font-weight: 700; font-size: 13px; }}
+.version {{ color: var(--ink-soft); font-family: var(--mono); font-size: 12px; }}
+.subbar {{ display: none; }}
+.update {{ margin-bottom: 18px; }}
+.radar-grid {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start; animation: none; }}
+.panel {{ background: var(--surface); border: 1px solid var(--border); border-radius: 28px; padding: 26px; }}
+.panel-glow {{ grid-column: span 2; grid-row: span 2; background: var(--surface); border: 1px solid var(--border); box-shadow: none; }}
+.radar-hero {{ margin-bottom: 22px; }}
+.radar-hero .orb {{ display: none; }}
+.radar-hero::before {{ content: '⌖'; width: 46px; height: 46px; border-radius: 50%; border: 1px solid var(--border); background: var(--surface); display: grid; place-items: center; color: var(--ink); float: right; font-size: 21px; }}
+.radar-hero h1 {{ font-weight: 300; font-size: clamp(34px, 5vw, 48px); line-height: 1; letter-spacing: -.02em; }}
+.radar-hero p {{ color: var(--ink-soft); margin-top: 10px; }}
+.ww {{ gap: 16px; }}
+.field-lbl {{ color: var(--ink-soft); font-weight: 600; }}
+.search, .body input, .body textarea {{ background: var(--surface-2); border-color: var(--border); border-radius: 16px; }}
+.search:focus-within {{ border-color: var(--accent); box-shadow: none; }}
+.search svg {{ color: var(--accent); }}
+.hint {{ color: var(--ink-soft); margin: 12px 0 20px; }}
+.collect {{ gap: 8px; }}
+.collect legend {{ color: var(--ink-soft); font-weight: 600; margin-bottom: 8px; }}
+.chip {{ min-height: 38px; border-radius: 999px; background: var(--surface-2); border-color: var(--border); color: var(--ink); }}
+.chip:has(input:checked) {{ border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: var(--surface-2); color: var(--ink); }}
+.chip input {{ accent-color: var(--accent); }}
+.tag {{ border-color: var(--accent); background: transparent; color: var(--accent); }}
+.tag:hover {{ background: rgba(201,245,59,.12); }}
+.btn-primary, .btn-open {{ background: var(--accent); color: var(--accent-ink); border-radius: 999px; box-shadow: none; }}
+.btn-primary:hover, .btn-open:hover {{ filter: brightness(1.07); }}
+.go-row {{ border-top-color: var(--border); padding-top: 20px; }}
+#msg.ok {{ color: var(--accent); }}
+#msg.bad {{ color: var(--bad); }}
+.right-col {{ display: contents; }}
+.kpis {{ display: none; }}
+.radar-insight-card {{ min-width: 0; }}
+.radar-insight-card.span-wide {{ grid-column: span 1; }}
+.radar-insight-card h2 {{ margin: 0; font-size: 19px; font-weight: 400; }}
+.insight-head {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }}
+.insight-action {{ width: 38px; height: 38px; border-radius: 50%; border: 0; background: var(--surface-2); color: var(--ink); }}
+.insight-big {{ font-size: 40px; font-weight: 300; line-height: 1.1; font-variant-numeric: tabular-nums; }}
+.insight-muted {{ color: var(--ink-soft); font-size: 13px; }}
+.origin-chart {{ min-height: 160px; display: grid; place-items: center; }}
+.origin-ring {{ width: 138px; height: 138px; border-radius: 50%; background: conic-gradient(var(--accent) var(--email-pct, 0%), var(--ink) var(--email-pct, 0%) var(--social-pct, 0%), var(--surface-3) var(--social-pct, 0%)); position: relative; }}
+.origin-ring::after {{ content: ''; position: absolute; inset: 25px; border-radius: 50%; background: var(--surface); }}
+.origin-center {{ position: absolute; inset: 0; display: grid; place-items: center; z-index: 1; font-size: 24px; color: var(--ink); }}
+.insight-legend {{ display: flex; gap: 16px; flex-wrap: wrap; justify-content: center; color: var(--ink-soft); font-size: 13px; }}
+.insight-legend i {{ display: inline-block; width: 14px; height: 14px; border-radius: 50%; margin-right: 6px; vertical-align: -2px; }}
+.insight-legend .email {{ background: var(--accent); }} .insight-legend .social {{ background: var(--ink); }} .insight-legend .other {{ background: var(--surface-3); border: 1px solid var(--ink-muted); }}
+.goal-track {{ height: 34px; border-radius: 999px; background: var(--surface-2); position: relative; margin: 14px 0 18px; }}
+.goal-fill {{ height: 100%; width: 0; border-radius: inherit; background: var(--accent); transition: width .4s; }}
+.goal-value {{ position: absolute; top: 50%; transform: translate(-50%, -50%); background: var(--accent-ink); color: var(--accent); border: 2px solid var(--accent); border-radius: 999px; padding: 2px 9px; font-size: 12px; }}
+.job-filter {{ display: flex; align-items: center; gap: 8px; background: var(--surface-2); border-radius: 999px; padding: 0 12px; color: var(--ink-soft); margin-bottom: 6px; }}
+.job-filter input {{ border: 0; outline: 0; background: transparent; padding: 7px 0; width: 100%; color: var(--ink); }}
+.activity-bars {{ height: 150px; display: flex; align-items: end; gap: 10px; margin-top: 14px; }}
+.activity-bar {{ flex: 1; min-width: 18px; height: var(--bar-height, 10%); border-radius: 9px 9px 3px 3px; background: repeating-linear-gradient(45deg, var(--ink-muted) 0 2px, transparent 2px 5px); cursor: pointer; }}
+.activity-bar.active {{ background: var(--accent); }}
+.activity-labels {{ display: flex; justify-content: space-between; color: var(--ink-soft); font-size: 11px; }}
+.trend-line {{ height: 120px; display: flex; align-items: center; gap: 7px; margin-top: 12px; }}
+.trend-point {{ flex: 1; height: var(--point-height, 20%); border-radius: 999px; background: var(--ink); opacity: .7; }}
+.trend-point.active {{ background: var(--accent); opacity: 1; }}
+.quality-row {{ display: flex; justify-content: space-between; align-items: end; gap: 12px; }}
+.quality-value {{ font-size: 40px; font-weight: 300; }}
+#jobs {{ display: grid; gap: 0; }}
+.job-card {{ background: transparent; border: 0; border-top: 1px solid var(--border); border-radius: 0; padding: 12px 0; }}
+.job-card:first-child {{ border-top: 0; }}
+.job-title {{ font-weight: 500; }}
+.job-meta {{ color: var(--ink-soft); }}
+.state.ok, .state.working {{ color: var(--accent); }}
+.state.working::before {{ background: var(--accent); box-shadow: 0 0 8px var(--accent); }}
+progress {{ accent-color: var(--accent); }} progress::-webkit-progress-value {{ background: var(--accent); }}
+#view-site {{ display: block; }}
+#view-site:not([hidden]) {{ display: block; }}
+#view-site .site-empty {{ min-height: 0; display: block; text-align: left; }}
+#view-site .site-empty-inner {{ max-width: none; display: block; }}
+.leads-head {{ display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px; }}
+.leads-table-wrap {{ overflow-x:auto; }}
+.leads-table th {{ color: var(--ink-soft); font-weight:500; }}
+.leads-table td {{ border-bottom-color: var(--border); }}
+.theme-light {{ color: var(--ink-soft); }}
+.ai {{ background: var(--accent); color: var(--accent-ink); border-radius: 22px; padding: 16px 18px; display: flex; align-items: center; gap: 14px; margin-bottom: 16px; }}
+.ai .sp {{ width: 42px; height: 42px; border-radius: 50%; background: rgba(0,0,0,.12); display: grid; place-items: center; flex: none; }}
+.ai b {{ display: block; font-size: 15px; }}
+.ai span {{ font-size: 13px; opacity: .75; }}
+@media (max-width: 1060px) {{ .radar-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} .panel-glow {{ grid-column: span 2; grid-row: auto; }} }}
+@media (max-width: 700px) {{ .radar-grid {{ grid-template-columns: 1fr; }} .panel-glow {{ grid-column: auto; }} .topbar {{ margin-bottom: 24px; }} .top-right {{ width: 100%; }} .top-search {{ flex: 1; min-width: 0; }} .theme-toggle {{ order: 3; }} .panel {{ padding: 20px; border-radius: 22px; }} }}
+</style></head><body>
+<div class="shell">
+  <aside class="rail" aria-label="Navegação principal">
+    <div class="rail-logo" title="Google Maps Scraper Kit">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
+    </div>
+    <div class="rail-group">
+      <button type="button" class="rail-btn active" id="nav-radar" title="Radar" aria-label="Abrir aba Radar">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19.07 4.93A10 10 0 0 0 6.99 3.34"/><path d="M4 6h.01"/><path d="M2.29 9.62A10 10 0 1 0 21.31 8.35"/><path d="M16.24 7.76A6 6 0 1 0 8.23 16.67"/><path d="M12 18h.01"/><path d="M17.99 11.66A6 6 0 0 1 15.77 16.67"/><circle cx="12" cy="12" r="2"/><path d="m13.41 10.59 5.66-5.66"/></svg>
+      </button>
+      <button type="button" class="rail-btn" id="nav-site" title="Site" aria-label="Abrir aba Site">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg>
+      </button>
+    </div>
+    <div class="rail-group rail-bottom">
+      <button type="button" class="rail-btn" id="nav-key" title="Chave da API" aria-label="Configurar chave da API">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <main class="workspace">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">⌖</span>
+        <span class="brand-name">Radar</span>
+        <button type="button" class="icon-chip" id="btn-back" title="Voltar para Radar" aria-label="Voltar para Radar" hidden>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <div class="crumbs" id="crumbs">
+          <span>Painel</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+          <strong id="crumb-current">Radar</strong>
+        </div>
+      </div>
+      <div class="top-right">
+        <div class="avatar" aria-hidden="true">RL</div>
+        <div class="segmented header-nav nav-tabs" role="tablist" aria-label="Seções do painel">
+          <button type="button" class="seg-btn active" id="header-tab-radar" role="tab" aria-selected="true">Radar</button>
+          <button type="button" class="seg-btn" id="header-tab-site" role="tab" aria-selected="false">Leads</button>
+        </div>
+        <div class="theme-toggle" role="group" aria-label="Tema">
+          <button type="button" id="theme-light">Claro</button><button type="button" id="theme-dark" class="active">Escuro</button>
+        </div>
+        <span class="version">v{version}</span>
+      </div>
+    </header>
+
+    <div class="subbar">
+      <div class="segmented" role="tablist" aria-label="Seções do painel">
+        <button type="button" class="seg-btn active" id="tab-radar" role="tab" aria-selected="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 12l4-4"/><circle cx="12" cy="12" r="2"/></svg>
+          Radar
+        </button>
+        <button type="button" class="seg-btn" id="tab-site" role="tab" aria-selected="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg>
+          Leads
+        </button>
+      </div>
+      <div class="status-pill" id="engine-status">
+        <span class="status-dot"></span>
+        <span id="status-text">Motor local ativo</span>
+        <span class="status-count" id="status-count">0</span>
+      </div>
+    </div>
+
+    <div class="update" id="update" role="status" hidden><b>Nova versão v<span id="up-v"></span> disponível</b> (você está na v{version}).
+      <a id="up-link" href="{repo}/releases/latest" target="_blank" rel="noopener">Ver novidades</a> ·
+      atualize com <code>bash scripts/update.sh</code>, ou <code>docker compose up -d --build</code> no Docker.</div>
+
+    <!-- ABA RADAR -->
+    <section id="view-radar" aria-label="Radar da API">
+      <div class="radar-grid">
+        <div class="panel panel-glow">
+          <div class="radar-hero">
+            <div class="orb" aria-hidden="true"></div>
+            <div>
+              <h1 class="radar-title">Radar de Leads</h1>
+              <p>Pesquise empresas no Google Maps e acompanhe toda a extração localmente.</p>
+            </div>
+          </div>
+
+          <form id="f">
+            <div class="ww">
+              <div class="pick">
+                <label class="field-lbl" for="what">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9h18v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9Z"/><path d="m3 9 2.45-4.9A2 2 0 0 1 7.24 3h9.52a2 2 0 0 1 1.8 1.1L21 9"/><path d="M12 3v6"/></svg>
+                  O que buscar
+                </label>
+                <div class="box">
+                  <div class="search">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                    <input id="what" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="what-opts"
+                      autocomplete="off" placeholder="Ex.: Dentists, Cafes…">
+                  </div>
+                  <ul class="opts" id="what-opts" role="listbox" aria-label="Tipos de negócio" hidden></ul>
+                </div>
+                <div class="tags" id="whats"></div>
+              </div>
+
+              <div class="pick">
+                <label class="field-lbl" for="where">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
+                  Onde buscar
+                </label>
+                <div class="box">
+                  <div class="search">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
+                    <input id="where" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="where-opts"
+                      autocomplete="off" placeholder="Ex.: São Paulo, Austin…">
+                  </div>
+                  <ul class="opts" id="where-opts" role="listbox" aria-label="Cidades" hidden></ul>
+                </div>
+                <div class="tags" id="wheres"></div>
+              </div>
+            </div>
+
+            <p class="hint">Escolha itens das listas; você pode adicionar vários. Cada tipo de negócio é buscado em cada cidade selecionada.</p>
+
+            <fieldset class="collect"><legend>Coletar nos sites</legend>
+              <label class="chip"><input type="checkbox" id="email" checked>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+                E-mails</label>
+              <div class="collect-choice">
+                <label class="chip"><input type="checkbox" id="socials" checked>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" x2="15.42" y1="13.51" y2="17.49"/><line x1="15.41" x2="8.59" y1="6.51" y2="10.49"/></svg>
+                  Redes sociais</label>
+                <button type="button" class="info-button" popovertarget="socials-help"
+                  aria-label="Sobre coleta de redes sociais"
+                  title="Busca links sociais nos sites das empresas. Pode deixar a extração um pouco mais lenta.">?</button>
+              </div>
+              <div class="collect-choice">
+                <label class="chip"><input type="checkbox" id="browser-sites">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>
+                  Renderizar sites (Playwright)</label>
+                <button type="button" class="info-button" popovertarget="browser-help"
+                  aria-label="Sobre renderização com Playwright"
+                  title="Reabre sites com navegador quando HTTP simples não encontra e-mail nem redes.">?</button>
+              </div>
+              <div id="socials-help" class="info-note" popover role="note" aria-label="Coleta de redes sociais">
+                <strong>Redes sociais</strong>
+                <p>Busca perfis de Instagram, Facebook, LinkedIn, TikTok, YouTube e X na página inicial de cada empresa.</p>
+                <p>Reaproveita a página já carregada na busca de e-mails. Desative se quiser apenas a lista do Maps.</p>
+              </div>
+              <div id="browser-help" class="info-note" popover role="note" aria-label="Renderização de sites">
+                <strong>Renderizar sites (Playwright)</strong>
+                <p>Tenta novamente com navegador quando a leitura rápida não encontra e-mail ou redes sociais.</p>
+                <p>Pode deixar o job mais lento (orçamento de 30s por job). Deixe desligado para máxima velocidade.</p>
+              </div>
+            </fieldset>
+
+            <details><summary><span class="sum-title">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+              Localização e idioma</span></summary><div class="body">
+              <p class="wide soft">Cada job centraliza o mapa automaticamente na cidade escolhida.</p>
+              <label for="zoom">Zoom<input id="zoom" type="number" min="1" max="21" value="15"></label>
+              <label for="lang">Idioma<input id="lang" value="pt" maxlength="2" pattern="[A-Za-z]{{2}}"></label>
+              <label for="country"><span>País <span class="soft">opcional</span></span><input id="country" maxlength="2" pattern="[A-Za-z]{{2}}" placeholder="da cidade"></label>
+            </div></details>
+
+            <details><summary><span class="sum-title">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" x2="20" y1="21" y2="21"/><line x1="4" x2="20" y1="14" y2="14"/><line x1="4" x2="20" y1="7" y2="7"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="14" r="2"/><circle cx="9" cy="21" r="2"/></svg>
+              Opções avançadas</span></summary><div class="body">
+              <label for="depth">Profundidade (depth)<input id="depth" type="number" min="1" max="1000" value="5">
+                <span class="soft">Cerca de 20 lugares por nível.</span></label>
+              <label for="max_time">Tempo limite (segundos)<input id="max_time" type="number" min="1" max="86400" value="600"></label>
+              <label for="reviews">Avaliações por local<input id="reviews" type="number" min="0" max="5" value="0">
+                <span class="soft">0 a 5 (~2–4s extras por local).</span></label>
+              <label class="chip wide"><input type="checkbox" id="verify"> Verificar domínio do e-mail (registro MX) e remover domínios inválidos</label>
+            </div></details>
+
+            <details><summary><span class="sum-title">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              Proxies</span></summary><div class="body">
+              <label class="wide" for="proxies">Um proxy por linha
+                <textarea id="proxies" rows="3" autocomplete="off" placeholder="Ex.: http://usuario:senha@proxy.exemplo.com:8000"></textarea>
+                <span class="soft">Aceita http:// ou https:// (com ou sem login) e socks5:// sem login. As senhas ficam mascaradas como ***.</span></label>
+            </div></details>
+
+            <div class="go-row">
+              <button type="submit" class="btn-primary" id="go">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+                Iniciar extração
+              </button>
+              <p id="msg" role="status" aria-live="polite"></p>
+            </div>
+
+            <label class="keybox" id="keybox" for="key" hidden>
+              <span>Chave da API (SCRAPER_API_KEY)</span>
+              <input id="key" type="password" autocomplete="off" placeholder="Cole sua X-API-Key aqui">
+            </label>
+          </form>
+        </div>
+
+        <div class="right-col">
+          <div class="kpis">
+            <div class="kpi"><span>Total de jobs</span><b id="kpi-total">0</b></div>
+            <div class="kpi"><span>Lugares coletados</span><b id="kpi-places">0</b></div>
+            <div class="kpi"><span>Em andamento</span><b id="kpi-active">0</b></div>
+          </div>
+
+          <div class="panel radar-insight-card">
+            <div class="insight-head"><h2>Jobs recentes</h2><span class="insight-muted" id="jobs-subtitle">ao vivo</span></div>
+            <div class="insight-muted">Meta do dia · <span id="jobs-goal-text">0 / 500</span></div>
+            <div class="goal-track"><div class="goal-fill" id="jobs-goal-fill"></div><b class="goal-value" id="jobs-goal-value">0%</b></div>
+            <label class="job-filter"><span aria-hidden="true">⌕</span><input id="job-filter-inline" placeholder="Filtrar jobs recentes…" aria-label="Filtrar jobs"></label>
+            <div class="job-list" id="jobs"></div>
+          </div>
+        </div>
+
+        <div class="panel radar-insight-card">
+          <div class="insight-head"><h2>Origem dos contatos</h2><button class="insight-action" type="button" aria-label="Atualizar métricas" id="radar-refresh">↗</button></div>
+          <div class="origin-chart" id="origin-chart"><div class="origin-ring"><span class="origin-center" id="origin-total">0</span></div></div>
+          <div class="insight-legend"><span><i class="email"></i>E-mails</span><span><i class="social"></i>Redes sociais</span><span><i class="other"></i>Outros</span></div>
+        </div>
+
+        <div class="panel radar-insight-card">
+          <div class="insight-head"><h2>Atividade de coleta</h2><button class="insight-action" type="button" aria-label="Ver leads" id="activity-leads">↗</button></div>
+          <div class="pl" id="activity-mode"><button class="on" type="button" data-metric="places">Lugares</button><button type="button" data-metric="emails">E-mails</button></div>
+          <div class="insight-big" id="activity-value">0</div>
+          <div class="activity-bars" id="daily-chart" role="img" aria-label="Atividade dos jobs"></div><div class="activity-labels"><span>Dom</span><span>Seg</span><span>Ter</span><span>Qua</span><span>Qui</span><span>Sex</span><span>Sáb</span></div>
+        </div>
+
+        <div class="panel radar-insight-card">
+          <div class="insight-head"><h2>Tendência</h2><button class="insight-action" type="button" aria-label="Abrir leads" id="trend-leads">↗</button></div>
+          <div class="insight-big" id="trend-value">0</div><div class="insight-muted">lugares por dia, média da semana</div>
+          <div class="trend-line" id="trend-chart" role="img" aria-label="Tendência semanal"></div>
+        </div>
+
+        <div class="radar-insight-card">
+          <div class="ai"><span class="sp">✦</span><div><b>Radar local</b><span id="radar-insight-text">Métricas calculadas a partir dos seus jobs.</span></div></div>
+          <div class="panel">
+            <div class="insight-head"><h2>Qualidade dos leads</h2><button class="insight-action" type="button" aria-label="Abrir leads com contato" id="quality-leads">↗</button></div>
+            <div class="quality-row"><div><div class="insight-muted">Leads com contato</div><div class="quality-value" id="quality-value">0%</div></div><div class="trend-line" id="quality-chart" aria-hidden="true"></div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ABA SITE: LEADS COLETADOS -->
+    <section id="view-site" hidden aria-label="Leads coletados">
+      <div id="leads-view">
+      <div class="panel">
+        <div class="leads-head"><div><h2>Leads coletados</h2><span class="insight-muted" id="leads-count">0 resultados</span></div><button type="button" class="btn-primary btn-compact" id="leads-refresh">Atualizar</button></div>
+        <label class="job-filter"><span aria-hidden="true">⌕</span><input id="leads-filter" placeholder="Filtrar empresa, categoria ou endereço…" aria-label="Filtrar leads"></label>
+        <div class="leads-table-wrap"><table class="leads-table"><thead><tr><th>Empresa</th><th>Cidade/endereço</th><th>Contato</th><th>Avaliação</th><th>Ação</th></tr></thead><tbody id="leads-body"></tbody></table></div>
+        <div class="empty" id="leads-empty" hidden>Nenhum lead disponível ainda. Inicie uma busca no Radar e abra os resultados quando o job terminar.</div>
+      </div>
+      </div>
+    </section>
+
+
+    <footer class="foot">
+      <div class="foot-links">
+        <span class="soft">100% local · dados salvos apenas nesta máquina</span>
+      </div>
+    </footer>
+  </main>
+</div>
+
+<!-- MODAL DE DETALHES DO JOB -->
+<div class="modal-backdrop" id="job-modal" role="dialog" aria-modal="true" aria-labelledby="jm-title" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <div class="orb orb-sm" aria-hidden="true"></div>
+        <div>
+          <h2 id="jm-title">Carregando job…</h2>
+          <div class="modal-sub" id="jm-sub"></div>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn-ghost btn-danger" id="jm-delete">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+          Excluir
+        </button>
+        <button type="button" class="btn-primary btn-compact" id="jm-close">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+          Fechar
+        </button>
+      </div>
+    </div>
+
+    <div id="jm-progress-wrap" hidden>
+      <progress id="jm-progress" max="100" value="0"></progress>
+    </div>
+    <div class="job-err" id="jm-error" hidden></div>
+
+    <div>
+      <div class="soft params-title">Parâmetros da pesquisa</div>
+      <div class="params-grid" id="jm-params"></div>
+      <div class="kw-list" id="jm-keywords"></div>
+    </div>
+
+    <div class="results-bar">
+      <h3 id="jm-res-title">Empresas encontradas</h3>
+      <label class="filter-box" aria-label="Filtrar resultados do job">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="jm-filter" type="search" placeholder="Filtrar empresa, telefone, e-mail, categoria, endereço…" autocomplete="off">
+      </label>
+    </div>
+
+    <div class="table-wrap">
+      <table class="res-table">
+        <thead>
+          <tr>
+            <th>Empresa</th>
+            <th>Telefone</th>
+            <th>E-mail</th>
+            <th>Site e redes</th>
+            <th>Avaliação</th>
+            <th>Endereço</th>
+            <th aria-label="Ações"></th>
+          </tr>
+        </thead>
+        <tbody id="jm-rows"></tbody>
+      </table>
+    </div>
   </div>
-  <p class="hint soft">Pick from the lists; add as many as you like. Each business type is searched in each city, one job per city.</p>
-  <fieldset class="collect"><legend>Collect</legend>
-    <label class="chip"><input type="checkbox" id="email" checked> Emails</label>
-    <div class="collect-choice">
-      <label class="chip"><input type="checkbox" id="socials" checked> Social accounts</label>
-      <button type="button" class="info-button" popovertarget="socials-help"
-        aria-label="About social accounts and scrape speed"
-        title="Finds social profile links on business websites. Website checks may slow the scrape."><span aria-hidden="true">!</span></button>
+</div>
+
+<!-- VIEW DE DETALHES DO ESTABELECIMENTO -->
+<section class="modal-backdrop" id="place-view" hidden aria-labelledby="place-title">
+  <div class="modal place-view">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <button type="button" class="btn-ghost btn-icon" id="place-back" aria-label="Voltar aos resultados">←</button>
+        <div>
+          <div class="soft">Informações do estabelecimento</div>
+          <h2 id="place-title">Carregando…</h2>
+        </div>
+      </div>
+      <button type="button" class="btn-primary btn-compact" id="place-close">Voltar aos resultados</button>
     </div>
-    <div class="collect-choice">
-      <label class="chip"><input type="checkbox" id="browser-sites"> Render websites (Playwright)</label>
-      <button type="button" class="info-button" popovertarget="browser-help"
-        aria-label="About website rendering and scrape speed"
-        title="Retries websites with a browser. This can slow the scrape; enable only when needed."><span aria-hidden="true">!</span></button>
-    </div>
-    <div id="socials-help" class="info-note" popover role="note" aria-label="Social account collection">
-      <strong>Social accounts</strong>
-      <p>Finds Instagram, Facebook, LinkedIn, TikTok, YouTube and X profile links on each business website.</p>
-      <p>Website checks may slow the scrape compared with collecting Maps listings alone. Pages already fetched for emails are reused.</p>
-      <p>Turn this option off when you do not need social accounts.</p>
-    </div>
-    <div id="browser-help" class="info-note" popover role="note" aria-label="Website rendering speed">
-      <strong>Render websites</strong>
-      <p>Retries websites when the quick website check finds no email addresses or social profile links.</p>
-      <p>This can slow the scrape. Browser retries share a 30-second budget per job, plus cleanup time. Leave this off for the fastest run.</p>
-    </div>
-  </fieldset>
-  <details><summary>Location and language</summary><div class="body">
-    <p class="wide soft">Each job centres the map on its city.</p>
-    <label for="zoom">Zoom<input id="zoom" type="number" min="1" max="21" value="15"></label>
-    <label for="lang">Language<input id="lang" value="en" maxlength="2" pattern="[A-Za-z]{{2}}"></label>
-    <label for="country"><span>Country <span class="soft">optional</span></span><input id="country" maxlength="2" pattern="[A-Za-z]{{2}}" placeholder="the city's"></label>
-  </div></details>
-  <details><summary>Advanced options</summary><div class="body">
-    <label for="depth">Depth<input id="depth" type="number" min="1" max="1000" value="5">
-      <span class="soft">About 20 places each.</span></label>
-    <label for="max_time">Time limit, seconds<input id="max_time" type="number" min="1" max="86400" value="600"></label>
-    <label for="reviews">Reviews per place<input id="reviews" type="number" min="0" max="5" value="0">
-      <span class="soft">0 to 5; about 2-4 s more per place.</span></label>
-    <label class="chip wide"><input type="checkbox" id="verify"> Check each email's domain (MX record) and drop the ones that do not exist</label>
-  </div></details>
-  <details><summary>Proxies</summary><div class="body">
-    <label class="wide" for="proxies">One per line
-      <textarea id="proxies" rows="3" autocomplete="off" placeholder="e.g. http://user:pass@proxy.example.com:8000"></textarea>
-      <span class="soft">http:// or https://, with or without user:pass; socks5:// without a login. Searches take turns,
-      and one Google refuses goes through the next. Passwords show as ***.</span></label>
-  </div></details>
-  <div class="go"><button class="primary" id="go">Start scraping</button><p id="msg" role="status" aria-live="polite"></p></div>
-  <label id="keybox" for="key" hidden>API key (SCRAPER_API_KEY)<input id="key" type="password" autocomplete="off"></label>
-</form></section>
-<section aria-labelledby="h-jobs"><h2 id="h-jobs">Jobs</h2>
-<div class="scroll"><table><thead><tr><th>Search</th><th>Created</th><th>Status</th><th>Results</th></tr></thead>
-<tbody id="jobs"></tbody></table></div></section>
-</main>
+    <div id="place-content"></div>
+  </div>
+</section>
+
 <script nonce="{nonce}">
 const $ = id => document.getElementById(id);
+let csrfToken = '';
 let key = ''; try {{ key = localStorage.getItem('gmskit-key') || ''; }} catch (e) {{}}
 $('key').value = key;
 $('key').addEventListener('change', () => {{ key = $('key').value; try {{ localStorage.setItem('gmskit-key', key); }} catch (e) {{}} load(); }});
+$('nav-key').addEventListener('click', () => {{
+  setTab('radar');
+  $('keybox').hidden = !$('keybox').hidden;
+  if (!$('keybox').hidden) $('key').focus();
+}});
+
 function api(method, path, body) {{
-  const h = {{}}; if (key) h['X-API-Key'] = key; if (body) h['Content-Type'] = 'application/json';
+  const h = {{}}; if (key) h['X-API-Key'] = key; if (csrfToken && method !== 'GET' && method !== 'HEAD') h['X-CSRF-Token'] = csrfToken; if (body) h['Content-Type'] = 'application/json';
   return fetch(path, {{method, headers: h, body: body ? JSON.stringify(body) : undefined}}).then(r => {{
-    if (r.status === 401) {{ $('keybox').hidden = false; throw new Error('This engine needs its API key: enter it below.'); }}
+    if (r.status === 401) {{ $('keybox').hidden = false; throw new Error('Esta API exige chave de acesso: informe a SCRAPER_API_KEY abaixo.'); }}
     return r;
   }});
 }}
 function say(t, kind) {{ $('msg').textContent = t; $('msg').className = kind || ''; }}
-function cell(tr, text, cls) {{ const td = document.createElement('td'); td.textContent = text; if (cls) td.className = cls; tr.appendChild(td); return td; }}
-function button(td, label, fn) {{ const b = document.createElement('button'); b.type = 'button'; b.textContent = label; b.addEventListener('click', fn); td.appendChild(b); }}
+function svgEl(tag, attrs) {{
+  const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+}}
+function makeIcon(paths, size) {{
+  const s = svgEl('svg', {{width: size || 14, height: size || 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+    'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true'}});
+  for (const [tag, attrs] of paths) s.appendChild(svgEl(tag, attrs));
+  return s;
+}}
+
+/* Tabs: Radar / Site */
+let activeTab = 'radar';
+function fileName(j) {{
+  const s = (j.Name || '').normalize('NFKD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+  return (s || 'resultados') + '-' + j.ID.slice(0, 8);
+}}
 async function download(j, fmt) {{
   const r = await api('GET', '/api/v1/jobs/' + j.ID + '/download' + (fmt === 'csv' ? '' : '?format=' + fmt));
-  if (!r.ok) return say('No results yet for this job.', 'bad');
+  if (!r.ok) return say('Ainda não há resultados para este job.', 'bad');
   const a = document.createElement('a'); a.href = URL.createObjectURL(await r.blob());
   a.download = fileName(j) + (fmt === 'leads' ? '-leads.csv' : '.' + fmt); document.body.appendChild(a); a.click(); a.remove();
 }}
-function fileName(j) {{  // "bakery-in-portland-or-c063a815": after the search, plus the job id's start
-  const s = (j.Name || '').normalize('NFKD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
-  return (s || 'results') + '-' + j.ID.slice(0, 8);
-}}
-const LABEL = {{pending: 'waiting', working: 'working', ok: 'done', failed: 'failed'}};
-function progress(j) {{
+const LABEL = {{pending: 'Aguardando', working: 'Em execução', ok: 'Concluído', failed: 'Falhou'}};
+function progressText(j) {{
   const p = j.Progress || {{}}, name = LABEL[j.Status] || j.Status;
-  if (j.Status === 'pending') return p.keywords_done ? name + ' (resumes at keyword ' + (p.keywords_done + 1) + ')' : name;
-  if (j.Status !== 'working') return name + (p.places ? ' · ' + p.places + ' places' : '');
-  const stage = {{search: 'keyword ' + Math.min(p.keywords_done + 1, p.keywords_total) + ' of ' + p.keywords_total,
-    reviews: 'reading reviews' + (p.reviews_total ? ' ' + p.reviews_done + ' of ' + p.reviews_total : ''),
-    websites: 'checking websites'}}[p.stage] || p.stage || '';
-  return name + ' · ' + stage + ' · ' + (p.places || 0) + ' places';
+  if (j.Status === 'pending') return p.keywords_done ? name + ' (retoma na palavra ' + (p.keywords_done + 1) + ')' : name;
+  if (j.Status !== 'working') return name + (p.places ? ' · ' + p.places + ' lugares' : '');
+  const stage = {{search: 'palavra ' + Math.min(p.keywords_done + 1, p.keywords_total) + ' de ' + p.keywords_total,
+    reviews: 'lendo avaliações' + (p.reviews_total ? ' ' + p.reviews_done + ' de ' + p.reviews_total : ''),
+    websites: 'verificando sites'}}[p.stage] || p.stage || '';
+  return name + ' · ' + stage + ' · ' + (p.places || 0) + ' lugares';
 }}
-async function remove(j) {{
-  if (!confirm('Delete this job and its results?')) return;
-  const r = await api('DELETE', '/api/v1/jobs/' + j.ID); say(r.ok ? 'Deleted.' : 'Could not delete it.', r.ok ? 'ok' : 'bad'); load();
+
+let allJobs = [];
+let openJobId = null;
+let openJobRows = [];
+let openJobRowsKey = '';
+let openPlaceRow = null;
+
+async function addParam(grid, label, value) {{
+  const d = document.createElement('div'); d.className = 'param-tile';
+  const s = document.createElement('span'); s.textContent = label;
+  const b = document.createElement('b'); b.textContent = value;
+  d.append(s, b); grid.appendChild(d);
 }}
-async function load() {{
-  try {{
-    const list = await (await api('GET', '/api/v1/jobs')).json() || [];
-    const tb = $('jobs'); tb.replaceChildren();
-    for (const j of list) {{
-      const tr = document.createElement('tr');
-      const name = cell(tr, j.Name); if (j.Error) {{ const s = document.createElement('div'); s.className = 'note'; s.textContent = j.Error; name.appendChild(s); }}
-      const when = new Date(j.Date);  // shown in this computer's time zone
-      cell(tr, isNaN(when) ? j.Date : when.toLocaleString([], {{dateStyle: 'medium', timeStyle: 'short'}}), 'when');
-      const st = cell(tr, ''), s = document.createElement('div');
-      const [word, ...more] = progress(j).split(' · ');
-      s.className = 'state ' + j.Status; s.textContent = word; st.appendChild(s);
-      if (more.length) {{ const c = document.createElement('div'); c.className = 'count'; c.textContent = more.join(' · '); st.appendChild(c); }}
-      if (j.Status === 'working') {{
-        const bar = document.createElement('progress'); bar.max = 100; bar.value = (j.Progress || {{}}).percent || 0;
-        bar.setAttribute('aria-label', 'Progress of ' + j.Name); st.appendChild(bar);
-      }}
-      const act = cell(tr, ''), row = document.createElement('div'); row.className = 'row'; act.appendChild(row);
-      if (j.Status !== 'pending' || (j.Progress || {{}}).places) {{
-        button(row, 'Leads CSV', () => download(j, 'leads')); button(row, 'Full CSV', () => download(j, 'csv')); button(row, 'JSON', () => download(j, 'json'));
-      }}
-      button(row, 'Delete', () => remove(j));
-      tb.appendChild(tr);
+function safeHref(url) {{
+  if (typeof url !== 'string') return '';
+  const t = url.trim();
+  if (/^https?:\\/\\//i.test(t)) return t;
+  if (/^[a-z0-9.-]+\\.[a-z]{{2,}}(\\/.*)?$/i.test(t)) return 'https://' + t;
+  return '';
+}}
+function hostOf(url) {{
+  try {{ return new URL(safeHref(url)).hostname.toLowerCase().replace(/^www\\./, ''); }}
+  catch (e) {{ return ''; }}
+}}
+function hasHost(url, domains) {{
+  const host = hostOf(url);
+  return !!host && domains.some(domain => host === domain || host.endsWith('.' + domain));
+}}
+function isSocialUrl(url) {{
+  return hasHost(url, ['instagram.com', 'facebook.com', 'fb.com', 'fb.me', 'linkedin.com', 'lnkd.in',
+    'tiktok.com', 'youtube.com', 'youtu.be', 'x.com', 'twitter.com']);
+}}
+function isGoogleUrl(url) {{
+  return hasHost(url, ['google.com', 'googleusercontent.com', 'googleapis.com', 'goo.gl']);
+}}
+function isOwnSite(url) {{
+  return !!safeHref(url) && !isSocialUrl(url) && !isGoogleUrl(url);
+}}
+function ownSiteStatus(url) {{
+  if (isOwnSite(url)) return 'Tem site próprio';
+  if (isSocialUrl(url)) return 'Só rede social';
+  return 'Sem site próprio';
+}}
+function parseJsonValue(value, fallback) {{
+  if (typeof value !== 'string' || !value.trim()) return fallback;
+  try {{ return JSON.parse(value); }} catch (e) {{ return fallback; }}
+}}
+function parseImageList(value) {{
+  const parsed = parseJsonValue(value, []);
+  const list = Array.isArray(parsed) ? parsed : (typeof parsed === 'string' ? [parsed] : []);
+  return list.map(item => typeof item === 'string' ? item : item && item.image).filter(url => /^https:\\/\\//i.test(String(url || '')));
+}}
+function textOrDash(value) {{ return value == null || String(value).trim() === '' ? '—' : String(value); }}
+function displayAddress(row) {{
+  if (row.address) return row.address;
+  const address = parseJsonValue(row.complete_address, {{}});
+  if (!address || typeof address !== 'object') return row.complete_address || '';
+  return ['street', 'borough', 'city', 'state', 'postal_code', 'country'].map(k => address[k]).filter(Boolean).join(', ');
+}}
+function hoursList(value) {{
+  const parsed = parseJsonValue(value, null);
+  if (!parsed || typeof parsed !== 'object') return [];
+  return Object.entries(parsed).map(([day, times]) => day + ': ' + (Array.isArray(times) ? times.join(', ') : times)).filter(Boolean);
+}}
+function readableLinks(value) {{
+  const parsed = parseJsonValue(value, []);
+  const list = Array.isArray(parsed) ? parsed : [parsed];
+  return list.map(item => {{
+    if (typeof item === 'string') return item;
+    return item && (item.link || item.url || item.source) || '';
+  }}).filter(Boolean);
+}}
+function openPlaceView(r) {{
+  openPlaceRow = r;
+  renderPlaceView(r);
+  $('place-view').hidden = false;
+  try {{ history.replaceState(null, '', '#place/' + encodeURIComponent(r.data_id || r.place_id || r.title || 'estabelecimento')); }} catch (e) {{}}
+}}
+function closePlaceView() {{
+  openPlaceRow = null;
+  $('place-view').hidden = true;
+  try {{ history.replaceState(null, '', openJobId ? '#job/' + openJobId : '#radar'); }} catch (e) {{}}
+}}
+function renderModalRows() {{
+  const tbody = $('jm-rows'); tbody.replaceChildren();
+  const q = $('jm-filter').value.trim().toLowerCase();
+  const filtered = q ? openJobRows.filter(r => Object.values(r).some(v => String(v || '').toLowerCase().includes(q))) : openJobRows;
+  $('jm-res-title').textContent = filtered.length === openJobRows.length ? 'Empresas encontradas (' + openJobRows.length + ')' : 'Empresas encontradas (' + filtered.length + ' de ' + openJobRows.length + ')';
+  if (!filtered.length) {{
+    const tr = document.createElement('tr'), td = document.createElement('td'); td.colSpan = 7; td.className = 'soft'; td.style.padding = '22px 14px';
+    td.textContent = openJobRows.length ? 'Nenhuma empresa corresponde ao filtro.' : 'Nenhum resultado disponível para este job até o momento.';
+    tr.appendChild(td); tbody.appendChild(tr); return;
+  }}
+  const socialsList = [['instagram', 'IG'], ['facebook', 'FB'], ['linkedin', 'LI'], ['tiktok', 'TT'], ['youtube', 'YT'], ['x', 'X']];
+  for (const r of filtered) {{
+    const tr = document.createElement('tr'); tr.className = 'res-row';
+    const tdTitle = document.createElement('td'); const placeCell = document.createElement('div'); placeCell.className = 'place-cell';
+    const thumb = document.createElement('img'); thumb.className = 'place-thumb'; thumb.alt = ''; thumb.loading = 'lazy'; thumb.referrerPolicy = 'no-referrer';
+    if (r.thumbnail && /^https:\\/\\//i.test(r.thumbnail)) thumb.src = r.thumbnail; else {{ thumb.className += ' place-thumb-fallback'; thumb.alt = 'Sem imagem'; thumb.src = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 40 40%22%3E%3Ccircle cx=%2220%22 cy=%2220%22 r=%2218%22 fill=%22%232F6BFF%22 fill-opacity=%22.15%22/%3E%3Cpath d=%22M20 9c-6 0-10 4-10 10 0 8 10 14 10 14s10-6 10-14c0-6-4-10-10-10Z%22 fill=%22none%22 stroke=%22%238FB2FF%22 stroke-width=%222%22/%3E%3Ccircle cx=%2220%22 cy=%2219%22 r=%223%22 fill=%22%238FB2FF%22/%3E%3C/svg%3E'; }}
+    const nameWrap = document.createElement('div'); nameWrap.className = 'place-name'; const bTitle = document.createElement('b'); bTitle.textContent = r.title || 'Sem nome'; nameWrap.appendChild(bTitle);
+    if (r.category) {{ const sub = document.createElement('div'); sub.className = 'res-sub'; sub.textContent = r.category; nameWrap.appendChild(sub); }}
+    placeCell.append(thumb, nameWrap); tdTitle.appendChild(placeCell);
+    const tdPhone = document.createElement('td'); tdPhone.textContent = r.phone || '—';
+    const tdMail = document.createElement('td'); tdMail.textContent = r.emails || '—';
+    const tdWeb = document.createElement('td'); const webHref = safeHref(r.website || '');
+    if (webHref) {{ const a = document.createElement('a'); a.className = 'res-link'; a.href = webHref; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = (r.website || '').replace(/^https?:\\/\\//i, '').slice(0, 40); tdWeb.appendChild(a); }} else tdWeb.textContent = '—';
+    const socWrap = document.createElement('div'); socWrap.className = 'res-sub'; let hasSoc = false;
+    for (const [k, label] of socialsList) {{ const sh = safeHref(String(r[k] || '').split(/[,\\s]+/).find(Boolean) || ''); if (sh) {{ if (hasSoc) socWrap.appendChild(document.createTextNode(' · ')); const sa = document.createElement('a'); sa.className = 'res-link'; sa.href = sh; sa.target = '_blank'; sa.rel = 'noopener noreferrer'; sa.textContent = label; socWrap.appendChild(sa); hasSoc = true; }} }}
+    if (hasSoc) tdWeb.appendChild(socWrap);
+    const tdRate = document.createElement('td'); tdRate.textContent = r.review_rating ? (r.review_rating + (r.review_count ? ' (' + r.review_count + ')' : '')) : '—';
+    const tdAddr = document.createElement('td'); tdAddr.textContent = displayAddress(r) || '—';
+    const tdAction = document.createElement('td'); tdAction.className = 'place-actions'; const open = document.createElement('button'); open.type = 'button'; open.className = 'btn-open place-open'; open.textContent = 'Ver estabelecimento'; open.addEventListener('click', () => openPlaceView(r)); tdAction.appendChild(open);
+    tr.append(tdTitle, tdPhone, tdMail, tdWeb, tdRate, tdAddr, tdAction); tbody.appendChild(tr);
+  }}
+}}
+
+async function renderJobModal(j) {{
+  $('jm-title').textContent = j.Name || 'Job sem título';
+  const when = new Date(j.Date);
+  const whenText = isNaN(when) ? j.Date : when.toLocaleString('pt-BR', {{dateStyle: 'medium', timeStyle: 'short'}});
+  $('jm-sub').textContent = progressText(j) + ' · Criado em ' + whenText + ' · ID ' + j.ID.slice(0, 8);
+
+  const p = j.Progress || {{}};
+  $('jm-progress-wrap').hidden = j.Status !== 'working';
+  if (j.Status === 'working') $('jm-progress').value = p.percent || 0;
+  $('jm-error').hidden = !j.Error;
+  if (j.Error) $('jm-error').textContent = j.Error;
+
+  const d = j.Data || {{}};
+  const grid = $('jm-params'); grid.replaceChildren();
+  addParam(grid, 'Status', LABEL[j.Status] || j.Status);
+  addParam(grid, 'Coordenadas / Zoom', (d.lat && d.lon ? d.lat + ', ' + d.lon : 'Automático') + ' · Zoom ' + (d.zoom || 15));
+  addParam(grid, 'Profundidade / Tempo', 'Depth ' + (d.depth || 1) + ' · ' + (d.max_time || 0) + 's');
+  addParam(grid, 'Idioma / País', (d.lang || '—') + ' · ' + (d.country || 'automático'));
+  const collects = [];
+  if (d.email) collects.push('E-mails');
+  if (d.socials) collects.push('Redes sociais');
+  if (d.browser_sites) collects.push('Playwright');
+  if (d.verify_emails) collects.push('Verificar MX');
+  addParam(grid, 'Coleta ativa', collects.length ? collects.join(', ') : 'Apenas Google Maps');
+  addParam(grid, 'Avaliações / Proxies', (d.reviews_max || 0) + ' avaliações · ' + ((d.proxies || []).length ? (d.proxies || []).join(', ') : 'Sem proxy'));
+
+  const kws = $('jm-keywords'); kws.replaceChildren();
+  for (const kw of (d.keywords || [])) {{
+    const chip = document.createElement('span'); chip.className = 'kw-chip'; chip.textContent = kw;
+    kws.appendChild(chip);
+  }}
+
+  $('jm-delete').onclick = () => removeJob(j);
+
+  const rowKey = j.ID + ':' + j.Status + ':' + (p.places || 0);
+  if (rowKey !== openJobRowsKey) {{
+    openJobRowsKey = rowKey;
+    try {{
+      const r = await api('GET', '/api/v1/jobs/' + j.ID + '/download?format=json');
+      openJobRows = r.ok ? await r.json() : [];
+    }} catch (e) {{
+      openJobRows = [];
     }}
-    if (!list.length) {{ const tr = document.createElement('tr'); cell(tr, 'No jobs yet. Start a search above.', 'soft').colSpan = 4; tb.appendChild(tr); }}
+    if (openJobId !== j.ID) return;
+    renderModalRows();
+  }}
+}}
+
+function openJobModal(j) {{
+  openJobId = j.ID;
+  openJobRowsKey = '';
+  $('jm-filter').value = '';
+  $('job-modal').hidden = false;
+  $('btn-back').hidden = false;
+  try {{ if (location.hash !== '#job/' + j.ID) history.replaceState(null, '', '#job/' + j.ID); }} catch (e) {{}}
+  renderJobModal(j);
+}}
+function closeJobModal() {{
+  openJobId = null;
+  openJobRows = [];
+  openJobRowsKey = '';
+  $('job-modal').hidden = true;
+  $('btn-back').hidden = activeTab === 'radar';
+  try {{ if (location.hash.startsWith('#job/')) history.replaceState(null, '', '#radar'); }} catch (e) {{}}
+}}
+$('jm-close').addEventListener('click', closeJobModal);
+$('job-modal').addEventListener('click', ev => {{ if (ev.target === $('job-modal')) closeJobModal(); }});
+$('place-close').addEventListener('click', closePlaceView);
+$('place-back').addEventListener('click', closePlaceView);
+$('place-view').addEventListener('click', ev => {{ if (ev.target === $('place-view')) closePlaceView(); }});
+document.addEventListener('keydown', ev => {{
+  if (ev.key !== 'Escape') return;
+  if (! $('place-view').hidden) return closePlaceView();
+  if (openJobId) closeJobModal();
+}});
+$('jm-filter').addEventListener('input', renderModalRows);
+
+let dashboardRows = [];
+let dashboardRowsLoading = false;
+let radarMetric = 'places';
+function rowContactCount(row) {{
+  return ['emails', 'phone', 'website', 'instagram', 'facebook', 'linkedin', 'tiktok', 'youtube', 'x']
+    .filter(k => String(row[k] || '').trim()).length;
+}}
+function renderLeads() {{
+  const body = $('leads-body'); body.replaceChildren(); const q = ($('leads-filter').value || '').trim().toLowerCase();
+  const rows = dashboardRows.filter(r => !q || [r.title, r.category, r.address, r.phone, r.emails].some(v => String(v || '').toLowerCase().includes(q)));
+  $('leads-count').textContent = rows.length + ' resultados'; $('leads-empty').hidden = rows.length > 0;
+  rows.slice(0, 200).forEach(r => {{
+    const tr = document.createElement('tr'); const name = document.createElement('td'); name.textContent = r.title || 'Sem nome';
+    const address = document.createElement('td'); address.textContent = displayAddress(r) || '—';
+    const contact = document.createElement('td'); contact.textContent = r.emails || r.phone || r.website || '—';
+    const rating = document.createElement('td'); rating.textContent = r.review_rating ? String(r.review_rating) : '—';
+    const action = document.createElement('td'); const button = document.createElement('button'); button.type = 'button'; button.className = 'btn-open'; button.textContent = 'Abrir'; button.addEventListener('click', () => openPlaceView(r)); action.appendChild(button);
+    tr.append(name, address, contact, rating, action); body.appendChild(tr);
+  }});
+}}
+async function loadDashboardRows() {{
+  if (dashboardRowsLoading) return; dashboardRowsLoading = true;
+  try {{ const rows = []; for (const j of allJobs) {{ if (rows.length >= 500) break; try {{ const r = await api('GET', '/api/v1/jobs/' + j.ID + '/download?format=json'); if (!r.ok) continue; const data = await r.json(); data.slice(0, 500 - rows.length).forEach(row => rows.push(Object.assign({{_job: j.ID, _date: j.Date}}, row))); }} catch (e) {{}} }} dashboardRows = rows; renderRadarInsights(); renderLeads(); }} finally {{ dashboardRowsLoading = false; }}
+}}
+function renderJobsList() {{
+  const tb = $('jobs'); tb.replaceChildren();
+  const filter = $('job-filter-inline') || $('job-filter');
+  const q = filter ? filter.value.trim().toLowerCase() : '';
+  const visible = q ? allJobs.filter(j => (j.Name || '').toLowerCase().includes(q) || ((j.Data || {{}}).keywords || []).some(k => k.toLowerCase().includes(q))) : allJobs;
+
+  let placesSum = 0, activeCount = 0;
+  for (const j of allJobs) {{
+    placesSum += ((j.Progress || {{}}).places || 0);
+    if (j.Status === 'working' || j.Status === 'pending') activeCount++;
+  }}
+  const oldTotal = $('kpi-total'), oldPlaces = $('kpi-places'), oldActive = $('kpi-active');
+  if (oldTotal) oldTotal.textContent = String(allJobs.length);
+  if (oldPlaces) oldPlaces.textContent = String(placesSum);
+  if (oldActive) oldActive.textContent = String(activeCount);
+  $('status-count').textContent = activeCount + (activeCount === 1 ? ' ativo' : ' ativos');
+  $('status-text').textContent = activeCount ? 'Motor processando' : 'Motor local ativo';
+
+  if (!visible.length) {{
+    const empty = document.createElement('div');
+    empty.className = 'soft';
+    empty.style.padding = '14px 2px';
+    empty.textContent = allJobs.length ? 'Nenhum job encontrado para esse filtro.' : 'Nenhum job criado ainda. Configure uma busca ao lado para começar.';
+    tb.appendChild(empty);
+    return;
+  }}
+
+  for (const j of visible) {{
+    const card = document.createElement('div'); card.className = 'job-card';
+    const top = document.createElement('div'); top.className = 'job-top';
+    const info = document.createElement('div'); info.style.minWidth = '0';
+
+    const title = document.createElement('div'); title.className = 'job-title'; title.textContent = j.Name;
+    const meta = document.createElement('div'); meta.className = 'job-meta';
+    const st = document.createElement('span'); st.className = 'state ' + j.Status; st.textContent = progressText(j);
+    const when = new Date(j.Date);
+    const dt = document.createElement('span');
+    dt.textContent = isNaN(when) ? j.Date : when.toLocaleString('pt-BR', {{dateStyle: 'medium', timeStyle: 'short'}});
+    meta.append(st, dt);
+    info.append(title, meta);
+
+    const actions = document.createElement('div'); actions.className = 'job-actions';
+    const openBtn = document.createElement('button'); openBtn.type = 'button'; openBtn.className = 'btn-open';
+    openBtn.textContent = j.Status === 'working' ? 'Acompanhar' : 'Abrir job';
+    openBtn.appendChild(makeIcon([['path', {{d: 'M5 12h14'}}], ['path', {{d: 'm12 5 7 7-7 7'}}]], 13));
+    openBtn.addEventListener('click', () => openJobModal(j));
+
+    const delBtn = document.createElement('button'); delBtn.type = 'button'; delBtn.className = 'btn-ghost btn-icon btn-danger';
+    delBtn.title = 'Excluir job'; delBtn.setAttribute('aria-label', 'Excluir ' + j.Name);
+    delBtn.appendChild(makeIcon([['path', {{d: 'M3 6h18'}}], ['path', {{d: 'M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6'}}], ['path', {{d: 'M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2'}}]], 14));
+    delBtn.addEventListener('click', () => removeJob(j));
+
+    actions.append(openBtn, delBtn);
+    top.append(info, actions);
+    card.appendChild(top);
+
+    if (j.Status === 'working') {{
+      const bar = document.createElement('progress'); bar.max = 100; bar.value = (j.Progress || {{}}).percent || 0;
+      bar.setAttribute('aria-label', 'Progresso de ' + j.Name);
+      card.appendChild(bar);
+    }}
+    if (j.Error) {{
+      const err = document.createElement('div'); err.className = 'job-err'; err.textContent = j.Error;
+      card.appendChild(err);
+    }}
+    tb.appendChild(card);
+  }}
+}}
+const inlineJobFilter = $('job-filter-inline');
+if (inlineJobFilter) inlineJobFilter.addEventListener('input', renderJobsList);
+if ($('leads-filter')) $('leads-filter').addEventListener('input', renderLeads);
+if ($('leads-refresh')) $('leads-refresh').addEventListener('click', loadDashboardRows);
+if ($('radar-refresh')) $('radar-refresh').addEventListener('click', loadDashboardRows);
+if ($('activity-leads')) $('activity-leads').addEventListener('click', () => setTab('site'));
+if ($('trend-leads')) $('trend-leads').addEventListener('click', () => setTab('site'));
+if ($('quality-leads')) $('quality-leads').addEventListener('click', () => setTab('site'));
+if ($('activity-mode')) $('activity-mode').addEventListener('click', ev => {{ const button = ev.target.closest('button[data-metric]'); if (!button) return; radarMetric = button.dataset.metric; [...$('activity-mode').querySelectorAll('button')].forEach(b => b.classList.toggle('on', b === button)); renderRadarInsights(); }});
+$('theme-light').addEventListener('click', () => {{ document.documentElement.dataset.theme = 'light'; $('theme-light').classList.add('active'); $('theme-dark').classList.remove('active'); }});
+$('theme-dark').addEventListener('click', () => {{ document.documentElement.dataset.theme = 'dark'; $('theme-dark').classList.add('active'); $('theme-light').classList.remove('active'); }});
+
+async function load() {{
+
+  try {{
+    allJobs = await (await api('GET', '/api/v1/jobs')).json() || [];
+    renderJobsList();
+    loadDashboardRows();
+    if (openJobId) {{
+      const cur = allJobs.find(x => x.ID === openJobId);
+      if (cur) renderJobModal(cur);
+    }} else if (location.hash.startsWith('#job/')) {{
+      const wanted = location.hash.slice(5);
+      const cur = allJobs.find(x => x.ID === wanted);
+      if (cur) openJobModal(cur);
+    }} else if (location.hash.startsWith('#place/')) {{
+      // Place views are opened from a loaded job; keep the current job view if available.
+      if (openPlaceRow) renderPlaceView(openPlaceRow);
+    }}
   }} catch (e) {{ say(e.message, 'bad'); }}
 }}
+
 const TYPES = {types};
-const whats = [], wheres = [];  // picked business types, picked cities {{label, lat, lon, country}}
-function tags(box, list) {{  // each pick is a button; pressing it removes the pick
+const whats = [], wheres = [];
+function tags(box, list) {{
   box.replaceChildren();
   list.forEach((v, i) => {{
     const b = document.createElement('button'), text = v.label || v; b.type = 'button'; b.className = 'tag';
-    b.textContent = text + ' ×'; b.setAttribute('aria-label', 'Remove ' + text);
+    b.textContent = text + ' ×'; b.setAttribute('aria-label', 'Remover ' + text);
     b.addEventListener('click', () => {{ list.splice(i, 1); tags(box, list); }}); box.appendChild(b);
   }});
 }}
-function combo(input, box, source, choose) {{  // a box that takes only picks from its own list: arrows move, Enter or a click picks
+function combo(input, box, source, choose) {{
   let items = [], active = -1, stale = false;
   function show(list) {{
     items = list; active = list.length ? 0 : -1; stale = false; box.replaceChildren();
@@ -553,7 +2244,7 @@ function combo(input, box, source, choose) {{  // a box that takes only picks fr
     input.setAttribute('aria-activedescendant', box.id + '-' + active); box.children[active].scrollIntoView({{block: 'nearest'}});
   }}
   function pick(i) {{ choose(items[i]); input.value = ''; say('', ''); source('', show); }}
-  input.addEventListener('input', () => {{  // the list shown belongs to the old text until the source answers
+  input.addEventListener('input', () => {{
     items = []; active = -1; stale = true; mark(); if ($('msg').className === 'bad') say('', ''); source(input.value.trim(), show); }});
   input.addEventListener('focus', () => source(input.value.trim(), show));
   input.addEventListener('blur', () => show([]));
@@ -564,18 +2255,18 @@ function combo(input, box, source, choose) {{  // a box that takes only picks fr
     }} else if (ev.key === 'Enter') {{  // never submits the form
       ev.preventDefault();
       if (active >= 0) pick(active);
-      else if (input.value.trim() && !stale) say('"' + input.value.trim() + '" is not in the list. Type a few letters, then pick from it.', 'bad');
+      else if (input.value.trim() && !stale) say('"' + input.value.trim() + '" não está na lista. Digite algumas letras e escolha uma opção.', 'bad');
     }} else if (ev.key === 'Escape') show([]);
   }});
 }}
-combo($('what'), $('what-opts'), (q, show) => {{  // names that start with q first, then the rest; 50 at most
+combo($('what'), $('what-opts'), (q, show) => {{
   q = q.toLowerCase();
   const hit = TYPES.filter(t => t.toLowerCase().includes(q)), first = hit.filter(t => t.toLowerCase().startsWith(q));
   show(first.concat(hit.filter(t => !first.includes(t))).slice(0, 50).map(t => ({{label: t}})));
 }}, t => {{ if (!whats.includes(t.label)) whats.push(t.label); tags($('whats'), whats); }});
-(function () {{  // What also offers Google's own category names, cached for 30 days, as text only
+(function () {{
   const key = 'gmskit-categories', month = 30 * 86400000, base = s => s.toLowerCase().replace(/s$/, '');
-  function add(names) {{  // after the kit's own list; "Dentist" is dropped when "Dentists" is there
+  function add(names) {{
     const have = new Set(TYPES.map(base));
     for (const n of names) if (!have.has(base(n))) {{ have.add(base(n)); TYPES.push(n); }}
   }}
@@ -591,45 +2282,51 @@ combo($('what'), $('what-opts'), (q, show) => {{  // names that start with q fir
   }}).catch(() => {{}});
 }})();
 let timer = 0;
-combo($('where'), $('where-opts'), (q, show) => {{  // the biggest cities that start with q; nothing typed, the biggest US ones
+combo($('where'), $('where-opts'), (q, show) => {{
   clearTimeout(timer);
   timer = setTimeout(async () => {{
     try {{
       const r = await api('GET', '/api/v1/cities?q=' + encodeURIComponent(q)); if (!r.ok) return;
       const found = await r.json();
-      if (q === $('where').value.trim() && document.activeElement === $('where')) show(found);  // else a newer lookup is coming
+      if (q === $('where').value.trim() && document.activeElement === $('where')) show(found);
     }} catch (e) {{ say(e.message, 'bad'); }}
   }}, 120);
 }}, c => {{ if (!wheres.some(w => w.label === c.label)) wheres.push(c); tags($('wheres'), wheres); }});
+
 $('f').addEventListener('submit', async ev => {{
   ev.preventDefault();
   for (const box of [$('what'), $('where')]) if (box.value.trim()) {{ box.focus();
-    return say('"' + box.value.trim() + '" is not picked yet. Pick it from the list, or clear the box.', 'bad'); }}
+    return say('"' + box.value.trim() + '" ainda não foi selecionado. Escolha na lista ou limpe o campo.', 'bad'); }}
   if (!whats.length || !wheres.length) {{ (whats.length ? $('where') : $('what')).focus();
-    return say('Pick at least one business type and one city from the lists.', 'bad'); }}
+    return say('Selecione pelo menos um tipo de negócio e uma cidade nas listas.', 'bad'); }}
   const proxies = $('proxies').value.split('\\n').map(s => s.trim()).filter(Boolean);
-  const go = $('go'); go.disabled = true; go.textContent = 'Starting…';
+  const go = $('go'); go.disabled = true; go.textContent = 'Iniciando…';
   let started = 0;
   try {{
-    for (const c of wheres) {{  // one job per city, its map centred on that city
+    for (const c of wheres) {{
       const keywords = whats.map(w => w + ' in ' + c.label);
-      const body = {{name: Array.from(keywords[0] + (keywords.length > 1 ? ' +' + (keywords.length - 1) + ' more' : '')).slice(0, 200).join(''),
+      const body = {{name: Array.from(keywords[0] + (keywords.length > 1 ? ' +' + (keywords.length - 1) + ' mais' : '')).slice(0, 200).join(''),
         keywords, lang: $('lang').value.trim().toLowerCase(), country: $('country').value.trim().toLowerCase() || c.country.toLowerCase(),
         lat: c.lat, lon: c.lon, zoom: +$('zoom').value || 15, depth: +$('depth').value, max_time: +$('max_time').value,
         email: $('email').checked, socials: $('socials').checked, browser_sites: $('browser-sites').checked, verify_emails: $('verify').checked,
         reviews_max: +$('reviews').value || 0}};
       if (proxies.length) body.proxies = proxies;
       const r = await api('POST', '/api/v1/jobs', body), d = await r.json();
-      if (!r.ok) return say('Not started' + (started ? ' after ' + started + ' job(s)' : '') + ': ' + d.message, 'bad');
+      if (!r.ok) return say('Não iniciado' + (started ? ' após ' + started + ' job(s)' : '') + ': ' + d.message, 'bad');
       started++;
     }}
-    say(started === 1 ? 'Started. It runs in the background, and the list below updates by itself.'
-      : 'Started ' + started + ' jobs, one per city. They run one after another, and the list below updates by itself.', 'ok');
+    say(started === 1 ? 'Extração iniciada em segundo plano. Acompanhe os jobs recentes ao lado.'
+      : started + ' jobs iniciados, um por cidade. Acompanhe na lista ao lado.', 'ok');
   }} catch (e) {{ say(e.message, 'bad'); }}
-  finally {{ go.disabled = false; go.textContent = 'Start scraping'; load(); }}
+  finally {{
+    go.disabled = false;
+    go.replaceChildren(makeIcon([['polygon', {{points: '6 3 20 12 6 21 6 3'}}]], 15), document.createTextNode('Iniciar extração'));
+    load();
+  }}
 }});
 load(); setInterval(load, 3000);
-(function () {{  // update notice: GitHub's latest release once a day, shown only when it is newer than this copy
+
+(function () {{
   const key = 'gmskit-update', day = 86400000, mine = '{version}';
   const num = v => (String(v).replace(/^v/, '').split('.').slice(0, 3).map(x => parseInt(x, 10) || 0));
   const newer = (a, b) => {{ const x = num(a), y = num(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]; return false; }};
@@ -650,46 +2347,9 @@ load(); setInterval(load, 3000);
       try {{ localStorage.setItem(key, JSON.stringify({{t: Date.now(), tag: d.tag_name}})); }} catch (e) {{}}
     }}).catch(() => {{}});
 }})();
-(function () {{  // sponsor tiles: only the entries Mahan marks "ui": true in sponsors.json, as text, https links only
-  const box = $('sponsors'), grid = $('sp-grid'), key = 'gmskit-sponsors', day = 86400000;
-  $('sp-close').addEventListener('click', () => {{ box.hidden = true; }});  // as gosom: hidden until the page reloads
-  const svg = (tag, attrs) => {{ const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
-    for (const k in attrs) e.setAttribute(k, attrs[k]); return e; }};
-  function render(list) {{
-    const shown = Array.isArray(list) ? list.filter(s => s && s.ui === true && typeof s.name === 'string' && s.name.trim()
-      && typeof s.url === 'string' && s.url.startsWith('https://')).slice(0, 4) : [];
-    if (!shown.length) return;
-    grid.replaceChildren();
-    for (const s of shown) {{
-      const a = document.createElement('a'), mark = document.createElement('span'), body = document.createElement('span');
-      a.className = 'sp'; a.href = s.url; a.target = '_blank'; a.rel = 'noopener noreferrer sponsored';
-      mark.className = 'sp-mark'; mark.setAttribute('aria-hidden', 'true'); mark.textContent = s.name.trim()[0].toUpperCase();
-      if (/^#[0-9a-f]{{6}}$/i.test(s.color || '')) {{  // the sponsor's own colour, with ink or white for contrast
-        const n = parseInt(s.color.slice(1), 16), lum = (0.299 * (n >> 16) + 0.587 * (n >> 8 & 255) + 0.114 * (n & 255)) / 255;
-        mark.style.setProperty('--brand', s.color); mark.style.color = lum > .6 ? '#17191c' : '#fff';
-      }}
-      const b = document.createElement('b'); b.textContent = s.name.slice(0, 40);
-      body.className = 'sp-body'; body.appendChild(b);
-      if (typeof s.tagline === 'string' && s.tagline.trim()) {{
-        const t = s.tagline.trim().slice(0, 120), line = document.createElement('span');
-        line.className = 'sp-line'; line.textContent = t[0].toUpperCase() + t.slice(1); body.appendChild(line);
-      }}
-      const go = svg('svg', {{width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
-        'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', class: 'sp-go', 'aria-hidden': 'true'}});
-      go.appendChild(svg('path', {{d: 'M7 17L17 7M8 7h9v9'}}));
-      a.append(mark, body, go); grid.appendChild(a);
-    }}
-    grid.hidden = $('sp-head').hidden = false;
-  }}
-  try {{
-    const c = JSON.parse(localStorage.getItem(key) || 'null');
-    if (c && Date.now() - c.t < day) return render(c.list);
-  }} catch (e) {{}}
-  fetch('{sponsors}', {{cache: 'no-store', credentials: 'omit'}}).then(r => r.ok ? r.json() : null).then(d => {{
-    if (!d || !Array.isArray(d.sponsors)) return;
-    render(d.sponsors);
-    try {{ localStorage.setItem(key, JSON.stringify({{t: Date.now(), list: d.sponsors}})); }} catch (e) {{}}
-  }}).catch(() => {{}});
+
+(function () {{
+  // No promotional sponsor or GitHub block is rendered in the dashboard.
 }})();
 </script></body></html>"""
 
@@ -766,9 +2426,9 @@ class Handler(BaseHTTPRequestHandler):
             self.fail(400, "the body is not valid JSON")
             return _REPLIED
 
-    def download(self, jid, query=""):
-        data = self.server.store.read_csv(jid) if JOB_ID.match(jid or "") else None
-        name = file_name(self.server.store.get(jid) if data is not None else None, jid or "")
+    def download(self, jid, query="", owner_id=None):
+        data = self.server.store.read_csv(jid, owner_id) if JOB_ID.match(jid or "") else None
+        name = file_name(self.server.store.get(jid, owner_id) if data is not None else None, jid or "")
         if data is None:
             return self.fail(404, "no results for this job (yet)")
         fmt = urllib.parse.parse_qs(query).get("format", ["csv"])[0]
@@ -784,21 +2444,136 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, jobs.guard_csv(data), "text/csv; charset=utf-8",  # a spreadsheet opens it: no formulas
                    [("Content-Disposition", f'attachment; filename="{name}.csv"')])
 
+    def session_cookie_token(self):
+        raw = self.headers.get("Cookie", "")
+        if not raw:
+            return ""
+        c = cookies.SimpleCookie()
+        try:
+            c.load(raw)
+        except cookies.CookieError:
+            return ""
+        morsel = c.get(SESSION_COOKIE)
+        return morsel.value if morsel else ""
+
+    def current_auth(self):
+        tok = self.session_cookie_token()
+        if not tok:
+            return None, None
+        store = self.server.store
+        sess = store.get_session(hash_token(tok))
+        if not sess:
+            return None, None
+        user = store.get_user(sess["user_id"])
+        if not user:
+            return None, None
+        return user, sess
+
+    def require_auth(self, csrf=False):
+        user, sess = self.current_auth()
+        if not user:
+            self.fail(401, "authentication required")
+            return None, None
+        if csrf:
+            sent = self.headers.get("X-CSRF-Token", "")
+            if not sent or not hmac.compare_digest(hash_token(sent), sess["csrf_hash"]):
+                self.fail(403, "missing or invalid CSRF token")
+                return None, None
+        return user, sess
+
+    def browser_request(self):
+        """Fetch Metadata marks requests made by the web browser; legacy clients send none."""
+        return any(k.lower().startswith("sec-fetch-") for k in self.headers)
+
+    def job_owner(self, csrf=False):
+        """O dono dos jobs desta requisição: sessão no browser, usuário de serviço no CLI legado.
+        Com sessão, mutações exigem CSRF. None = recusado."""
+        if self.browser_request():
+            user, _ = self.require_auth(csrf=csrf)
+            return user["id"] if user else None
+        user, sess = self.current_auth()
+        if not user:
+            return getattr(self.server.store, "service_user_id", "") or self.server.store.ensure_service_user()
+        if csrf:
+            sent = self.headers.get("X-CSRF-Token", "")
+            if not sent or not hmac.compare_digest(hash_token(sent), sess["csrf_hash"]):
+                self.fail(403, "missing or invalid CSRF token")
+                return None
+        return user["id"]
+
+    def issue_session(self, user_id, remember=True):
+        raw_tok = secrets.token_urlsafe(32)
+        tok_hash = hash_token(raw_tok)
+        raw_csrf = session_csrf(self.server.store, tok_hash)
+        days = SESSION_DAYS if remember else 1
+        expires = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(timespec="seconds")
+        self.server.store.create_session(user_id, tok_hash, hash_token(raw_csrf), expires)
+        parts = [f"{SESSION_COOKIE}={raw_tok}", "HttpOnly", "SameSite=Lax", "Path=/"]
+        if remember:
+            parts.append(f"Max-Age={SESSION_DAYS * 86400}")
+        return raw_csrf, [("Set-Cookie", "; ".join(parts))]
+
+    @staticmethod
+    def clear_session_headers():
+        return [("Set-Cookie", f"{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")]
+
+    def download_saved_leads(self, user, query=""):
+        rows = self.server.store.list_saved_leads(user["id"])
+        fmt = urllib.parse.parse_qs(query).get("format", ["csv"])[0]
+        if fmt == "json":
+            return self.reply(200, json.dumps(rows, ensure_ascii=False).encode(), "application/json; charset=utf-8",
+                              [("Content-Disposition", 'attachment; filename="saved-leads.json"')])
+        cols = jobs.COLUMNS + jobs.EXTRA + jobs.SOCIALS + ["email_host", "website_fetch_status"]
+        raw_csv = jobs.to_csv(rows, cols)
+        if fmt == "leads":
+            return self.reply(200, jobs.leads_csv(raw_csv), "text/csv; charset=utf-8",
+                              [("Content-Disposition", 'attachment; filename="saved-leads.csv"')])
+        if fmt != "csv":
+            return self.fail(400, "format must be csv, leads or json")
+        return self.reply(200, jobs.guard_csv(raw_csv), "text/csv; charset=utf-8",
+                          [("Content-Disposition", 'attachment; filename="saved-leads-full.csv"')])
+
     def do_GET(self):
         if not self.guard():
             return
         path, _, query = self.path.partition("?")
         store = self.server.store
+        if path == "/api/v1/auth/me":
+            user, sess = self.require_auth(csrf=False)
+            if not user:
+                return
+            csrf = session_csrf(store, sess["token_hash"])
+            return self.reply(200, {"user": jobs.Store.public_user(user), "csrf_token": csrf})
+        if path == "/api/v1/leads":
+            user, _ = self.require_auth(csrf=False)
+            if not user:
+                return
+            leads = store.list_saved_leads(user["id"])
+            return self.reply(200, {"leads": leads, "total": len(leads)})
+        if path == "/api/v1/leads/download":
+            user, _ = self.require_auth(csrf=False)
+            if not user:
+                return
+            return self.download_saved_leads(user, query)
         if path == "/api/v1/jobs":  # null when empty, as before: the docs' health check
-            return self.reply(200, [jobs.public(j) for j in store.all()] or None)
+            owner = self.job_owner()
+            if owner is None:
+                return
+            return self.reply(200, [jobs.public(j) for j in store.all(owner)] or None)
         m = JOB_PATH.match(path)
         if m:
+            owner = self.job_owner()
+            if owner is None:
+                return
             if m.group(2):
-                return self.download(m.group(1), query)
-            job = store.get(m.group(1))
+                return self.download(m.group(1), query, owner)
+            job = store.get(m.group(1), owner)
             return self.reply(200, jobs.public(job)) if job else self.fail(404, "job not found")
         if path == "/download":  # the old web UI's download link
-            return self.download(urllib.parse.parse_qs(query).get("id", [""])[0], query)
+            owner = self.job_owner()
+            if owner is None:
+                return
+            return self.download(urllib.parse.parse_qs(query).get("id", [""])[0], query, owner)
         if path == "/api/docs":
             nonce = secrets.token_urlsafe(16)
             csp = f"default-src 'none'; style-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -811,10 +2586,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             nonce = secrets.token_urlsafe(16)
             csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
-                   "connect-src 'self' https://raw.githubusercontent.com https://api.github.com; img-src 'self' data:; "
+                   "connect-src 'self' https://raw.githubusercontent.com https://api.github.com; img-src 'self' data: https:; "
                    "form-action 'self'; base-uri 'none'; "
                    "frame-ancestors 'none'")
-            page = PAGE.format(nonce=nonce, version=VERSION, repo=REPO, sponsors=SPONSORS, releases=RELEASES, types=TYPES_JS,
+            page = PAGE.format(nonce=nonce, version=VERSION, repo=REPO, releases=RELEASES, types=TYPES_JS,
                                categories=CATEGORIES).encode()
             return self.reply(200, page, "text/html; charset=utf-8", [("Content-Security-Policy", csp)])
         self.fail(404, "not found")
@@ -824,8 +2599,122 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.guard():
             return
-        if self.path.split("?")[0] != "/api/v1/jobs":
+        path = self.path.split("?")[0]
+        store = self.server.store
+        if path == "/api/v1/auth/register":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(422, "JSON object expected")
+            try:
+                name = validate_name(body.get("name"))
+                email = validate_email(body.get("email"))
+                password = validate_password(body.get("password"))
+            except ValueError as e:
+                return self.fail(422, str(e))
+            remember = bool(body.get("remember", True))
+            salt, digest = hash_password(password)
+            try:
+                uid = store.create_user(email, name, salt, digest)
+            except sqlite3.IntegrityError:
+                return self.fail(409, "já existe uma conta com este e-mail")
+            csrf, headers = self.issue_session(uid, remember=remember)
+            user = store.get_user(uid)
+            log(f"account {uid} registered")
+            return self.reply(201, {"user": jobs.Store.public_user(user), "csrf_token": csrf}, headers=headers)
+        if path == "/api/v1/auth/login":
+            client_key = self.client_address[0] if self.client_address else "local"
+            locked = login_locked_seconds(client_key)
+            if locked:
+                return self.fail(429, f"muitas tentativas; aguarde {locked} s")
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(422, "JSON object expected")
+            email = str(body.get("email") or "").strip().casefold()
+            password = body.get("password")
+            remember = bool(body.get("remember", True))
+            user = store.get_user_by_email(email) if email else None
+            if not user or not isinstance(password, str) or not verify_password(password, user["password_salt"], user["password_hash"]):
+                wait_s = record_login_fail(client_key)
+                if wait_s:
+                    return self.fail(429, f"muitas tentativas; aguarde {wait_s} s")
+                return self.fail(401, "e-mail ou senha incorretos")
+            clear_login_fail(client_key)
+            old_tok = self.session_cookie_token()
+            if old_tok:
+                store.revoke_session(hash_token(old_tok))
+            csrf, headers = self.issue_session(user["id"], remember=remember)
+            return self.reply(200, {"user": jobs.Store.public_user(user), "csrf_token": csrf}, headers=headers)
+        if path == "/api/v1/auth/logout":
+            user, sess = self.require_auth(csrf=True)
+            if not user:
+                return
+            store.revoke_session(sess["token_hash"])
+            return self.reply(200, {"message": "logged out"}, headers=self.clear_session_headers())
+        if path == "/api/v1/auth/password":
+            user, sess = self.require_auth(csrf=True)
+            if not user:
+                return
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(422, "JSON object expected")
+            cur_pw = body.get("current_password")
+            if not isinstance(cur_pw, str) or not verify_password(cur_pw, user["password_salt"], user["password_hash"]):
+                return self.fail(401, "senha atual incorreta")
+            try:
+                new_pw = validate_password(body.get("new_password"))
+            except ValueError as e:
+                return self.fail(422, str(e))
+            salt, digest = hash_password(new_pw)
+            store.update_user_password(user["id"], salt, digest)
+            store.revoke_other_sessions(user["id"], sess["token_hash"])
+            return self.reply(200, {"message": "password updated"})
+        if path == "/api/v1/auth/email":
+            user, sess = self.require_auth(csrf=True)
+            if not user:
+                return
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(422, "JSON object expected")
+            cur_pw = body.get("current_password")
+            if not isinstance(cur_pw, str) or not verify_password(cur_pw, user["password_salt"], user["password_hash"]):
+                return self.fail(401, "senha atual incorreta")
+            try:
+                new_email = validate_email(body.get("new_email"))
+            except ValueError as e:
+                return self.fail(422, str(e))
+            try:
+                updated = store.update_user_email(user["id"], new_email)
+                store.revoke_other_sessions(user["id"], sess["token_hash"])
+            except sqlite3.IntegrityError:
+                return self.fail(409, "já existe uma conta com este e-mail")
+            return self.reply(200, {"user": jobs.Store.public_user(updated)})
+        if path == "/api/v1/leads":
+            user, _ = self.require_auth(csrf=True)
+            if not user:
+                return
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict) or not isinstance(body.get("leads"), list):
+                return self.fail(422, "leads list expected")
+            rows = body.get("leads")[:1000]
+            res = store.save_leads(user["id"], rows, job_id=str(body.get("job_id") or ""),
+                                   job_name=str(body.get("job_name") or ""))
+            res["leads"] = store.list_saved_leads(user["id"])
+            return self.reply(200, res)
+        if path != "/api/v1/jobs":
             return self.fail(404, "not found")
+        owner = self.job_owner(csrf=True)
+        if owner is None:
+            return
         body = self.body()
         if body is _REPLIED:
             return
@@ -834,7 +2723,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             return self.fail(422, str(e))
         try:
-            jid = self.server.store.create(name, data)
+            jid = store.create(name, data, owner)
         except (UnicodeEncodeError, ValueError) as e:  # validate() keeps these out; a belt for the braces
             return self.fail(422, f"invalid body: {e}")
         except sqlite3.Error as e:  # a full disk or a locked database: answer, do not drop the connection
@@ -843,13 +2732,83 @@ class Handler(BaseHTTPRequestHandler):
         log(f"job {jid} created: {len(data['keywords'])} keyword(s)")
         self.reply(201, {"id": jid})
 
+    def do_PATCH(self):
+        if not self.guard():
+            return
+        path = self.path.split("?")[0]
+        store = self.server.store
+        if path == "/api/v1/auth/profile":
+            user, _ = self.require_auth(csrf=True)
+            if not user:
+                return
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(422, "JSON object expected")
+            try:
+                name = validate_name(body.get("name", user["name"]))
+                company = str(body.get("company", user.get("company", "")) or "").strip()[:120]
+                color = validate_avatar_color(body.get("avatar_color", user.get("avatar_color", "")))
+                photo = validate_avatar_photo(body["avatar_photo"]) if "avatar_photo" in body else None
+            except ValueError as e:
+                return self.fail(422, str(e))
+            updated = store.update_user_profile(user["id"], name, company, color, photo)
+            return self.reply(200, {"user": jobs.Store.public_user(updated)})
+        if path == "/api/v1/auth/preferences":
+            user, _ = self.require_auth(csrf=True)
+            if not user:
+                return
+            body = self.body()
+            if body is _REPLIED:
+                return
+            try:
+                prefs = validate_prefs(body)
+            except ValueError as e:
+                return self.fail(422, str(e))
+            updated = store.update_user_prefs(user["id"], prefs)
+            return self.reply(200, {"user": jobs.Store.public_user(updated)})
+        self.fail(404, "not found")
+
     def do_DELETE(self):
         if not self.guard():
             return
-        m = JOB_PATH.match(self.path.split("?")[0])
+        path = self.path.split("?")[0]
+        store = self.server.store
+        if path == "/api/v1/auth/account":
+            user, _ = self.require_auth(csrf=True)
+            if not user:
+                return
+            body = self.body()
+            if body is _REPLIED:
+                return
+            pw = body.get("password") if isinstance(body, dict) else None
+            if not isinstance(pw, str) or not verify_password(pw, user["password_salt"], user["password_hash"]):
+                return self.fail(401, "senha incorreta")
+            store.delete_user(user["id"])
+            log(f"account {user['id']} deleted")
+            return self.reply(200, {"message": "account deleted"}, headers=self.clear_session_headers())
+        if path == "/api/v1/leads":
+            user, _ = self.require_auth(csrf=True)
+            if not user:
+                return
+            removed = store.clear_saved_leads(user["id"])
+            return self.reply(200, {"deleted": removed, "total": 0})
+        lm = LEAD_PATH.match(path)
+        if lm:
+            user, _ = self.require_auth(csrf=True)
+            if not user:
+                return
+            if not store.delete_saved_lead(user["id"], lm.group(1)):
+                return self.fail(404, "lead not found")
+            return self.reply(200, {"message": "deleted"})
+        m = JOB_PATH.match(path)
         if not m or m.group(2):
             return self.fail(404, "not found")
-        if not self.server.store.delete(m.group(1)):  # delete first: a job claimed after the cancel sees it is gone
+        owner = self.job_owner(csrf=True)
+        if owner is None:
+            return
+        if not store.delete(m.group(1), owner):  # delete first: a job claimed after the cancel sees it is gone
             return self.fail(404, "job not found")
         self.server.worker.cancel(m.group(1))
         log(f"job {m.group(1)} deleted")
@@ -946,6 +2905,7 @@ def main():
         sys.exit(f"✗ Another engine already uses {a.data}: {e}. Stop it first (python3 scripts/engine.py stop, "
                  "or docker compose stop).")
     store = jobs.Store(a.data)
+    store.purge_sessions()
     headless = env["SCRAPER_HEADLESS"].strip().lower() not in ("0", "false", "no", "off")
     worker = jobs.Worker(store, log, headless=headless)
     try:
@@ -994,6 +2954,10 @@ def main():
         # Website-pass threads may still be inside a fetch (up to SITE_HARD s each); the interpreter
         # would wait for them before closing the socket. The job is already saved: leave now.
         os._exit(code)
+
+
+from ui_extra import patch  # visual v3: login, conta e gráficos
+PAGE = patch(PAGE)
 
 
 if __name__ == "__main__":

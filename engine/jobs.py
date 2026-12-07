@@ -11,7 +11,7 @@ waits and retries a bounded number of times (through the next proxy when there i
 stops with a clear Error. A watchdog stops Chrome when a job overruns its max_time, so no job can
 stick on "working". Standard library only.
 """
-import concurrent.futures, csv, html, http.client, io, ipaddress, json, math, os, re, socket
+import concurrent.futures, csv, html, http.client, io, ipaddress, json, math, os, re, secrets, socket
 import shutil, sqlite3, tempfile, threading, time, urllib.parse, urllib.request, uuid
 from datetime import datetime, timezone
 
@@ -227,8 +227,22 @@ def to_row(place, keyword):
 
 
 def place_key(p):
-    """What makes two places (or rows) the same place."""
-    return p.get("data_id") or p.get("place_id") or p.get("link") or p.get("title")
+    """What makes two places (or rows) the same place. Sem identificador do Google, título+endereço:
+    dois negócios homônimos em endereços diferentes são lugares diferentes."""
+    if p.get("data_id") or p.get("place_id") or p.get("link"):
+        return p.get("data_id") or p.get("place_id") or p.get("link")
+    addr = p.get("address") or ""
+    if not addr and p.get("complete_address"):
+        try:
+            ca = json.loads(p["complete_address"])
+            if isinstance(ca, dict):
+                addr = ", ".join(str(ca[k]) for k in ("street", "borough", "city", "state", "postal_code", "country") if ca.get(k))
+        except (ValueError, TypeError):
+            addr = str(p.get("complete_address") or "")
+    title = str(p.get("title") or "").strip()
+    if title and addr:
+        return title + "|" + str(addr).strip()
+    return title or None
 
 
 # What Excel or Sheets would run as a formula (a phone number is not), also behind quotes the guard
@@ -287,9 +301,54 @@ class Store:
         with self.lock, self.db:
             self.db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, name TEXT NOT NULL, "
                             "date TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL, "
-                            "error TEXT NOT NULL DEFAULT '', progress TEXT NOT NULL DEFAULT '{}')")
+                            "error TEXT NOT NULL DEFAULT '', progress TEXT NOT NULL DEFAULT '{}', "
+                            "owner_id TEXT NOT NULL DEFAULT '')")
             if "progress" not in [c[1] for c in self.db.execute("PRAGMA table_info(jobs)")]:  # a P1 or P2 store
                 self.db.execute("ALTER TABLE jobs ADD COLUMN progress TEXT NOT NULL DEFAULT '{}'")
+            if "owner_id" not in [c[1] for c in self.db.execute("PRAGMA table_info(jobs)")]:  # jobs anteriores às contas
+                self.db.execute("ALTER TABLE jobs ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''")
+            self.db.execute("CREATE TABLE IF NOT EXISTS users ("
+                            "id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, "
+                            "company TEXT NOT NULL DEFAULT '', avatar_color TEXT NOT NULL DEFAULT '', "
+                            "avatar_photo TEXT NOT NULL DEFAULT '', prefs TEXT NOT NULL DEFAULT '{}', "
+                            "password_salt TEXT NOT NULL, password_hash TEXT NOT NULL, "
+                            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS sessions ("
+                            "token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, csrf_hash TEXT NOT NULL, "
+                            "created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT NOT NULL DEFAULT '')")
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS saved_leads ("
+                            "id TEXT PRIMARY KEY, user_id TEXT NOT NULL, place_key TEXT NOT NULL, "
+                            "source_job_id TEXT NOT NULL DEFAULT '', source_job_name TEXT NOT NULL DEFAULT '', "
+                            "title TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '', "
+                            "phone TEXT NOT NULL DEFAULT '', emails TEXT NOT NULL DEFAULT '', "
+                            "website TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', "
+                            "review_rating TEXT NOT NULL DEFAULT '', review_count TEXT NOT NULL DEFAULT '', "
+                            "data TEXT NOT NULL DEFAULT '{}', saved_at TEXT NOT NULL, "
+                            "UNIQUE(user_id, place_key))")
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_saved_leads_user_saved ON saved_leads(user_id, saved_at)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS engine_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+        self.service_user_id = self.ensure_service_user()
+        with self.lock, self.db:  # jobs sem dono (anteriores às contas) passam ao usuário de serviço local
+            self.db.execute("UPDATE jobs SET owner_id = ? WHERE owner_id IS NULL OR owner_id = ''",
+                            (self.service_user_id,))
+
+    SERVICE_EMAIL = "service@localhost.invalid"
+
+    def ensure_service_user(self):
+        """A conta interna dos clientes sem sessão (scripts/CLI): nunca entra por login (hash vazio)."""
+        with self.lock, self.db:
+            r = self.db.execute("SELECT id FROM users WHERE email = ?", (self.SERVICE_EMAIL,)).fetchone()
+            if r:
+                return r[0]
+            uid = str(uuid.uuid4())
+            now = utc_now()
+            self.db.execute(
+                "INSERT INTO users (id, email, name, company, avatar_color, avatar_photo, prefs, "
+                "password_salt, password_hash, created_at, updated_at) VALUES (?, ?, 'Local Service', '', '', '', '{}', '', '', ?, ?)",
+                (uid, self.SERVICE_EMAIL, now, now))
+        return uid
 
     SELECT = "SELECT id, name, date, status, data, error, progress FROM jobs"
 
@@ -300,21 +359,29 @@ class Store:
         return {"ID": r[0], "Name": r[1], "Date": r[2], "Status": r[3], "Data": json.loads(r[4]), "Error": r[5],
                 "Progress": json.loads(r[6] or "{}")}
 
-    def create(self, name, data):
+    def create(self, name, data, owner_id=None):
         jid = str(uuid.uuid4())
+        owner = owner_id or getattr(self, "service_user_id", "") or self.ensure_service_user()
         with self.lock, self.db:
-            self.db.execute("INSERT INTO jobs (id, name, date, status, data, error, progress) "
-                            "VALUES (?, ?, ?, 'pending', ?, '', '{}')", (jid, name, utc_now(), json.dumps(data)))
+            self.db.execute("INSERT INTO jobs (id, name, date, status, data, error, progress, owner_id) "
+                            "VALUES (?, ?, ?, 'pending', ?, '', '{}', ?)", (jid, name, utc_now(), json.dumps(data), owner))
         return jid
 
-    def get(self, jid):
+    def get(self, jid, owner_id=None):
         with self.lock:
-            r = self.db.execute(self.SELECT + " WHERE id = ?", (jid,)).fetchone()
+            if owner_id is None:
+                r = self.db.execute(self.SELECT + " WHERE id = ?", (jid,)).fetchone()
+            else:
+                r = self.db.execute(self.SELECT + " WHERE id = ? AND owner_id = ?", (jid, owner_id)).fetchone()
         return self._job(r) if r else None
 
-    def all(self):
+    def all(self, owner_id=None):
         with self.lock:
-            return [self._job(r) for r in self.db.execute(self.SELECT + " ORDER BY rowid DESC")]
+            if owner_id is None:
+                rows = self.db.execute(self.SELECT + " ORDER BY rowid DESC").fetchall()
+            else:
+                rows = self.db.execute(self.SELECT + " WHERE owner_id = ? ORDER BY rowid DESC", (owner_id,)).fetchall()
+            return [self._job(r) for r in rows]
 
     def update(self, jid, status, error=""):
         with self.lock, self.db:
@@ -358,9 +425,14 @@ class Store:
                     resumed += 1
         return resumed, failed
 
-    def delete(self, jid):
+    def delete(self, jid, owner_id=None):
         with self.lock, self.db:
-            gone = self.db.execute("DELETE FROM jobs WHERE id = ?", (jid,)).rowcount
+            if owner_id is None:
+                gone = self.db.execute("DELETE FROM jobs WHERE id = ?", (jid,)).rowcount
+            else:
+                gone = self.db.execute("DELETE FROM jobs WHERE id = ? AND owner_id = ?", (jid, owner_id)).rowcount
+            if not gone:
+                return False
             for path in (self.csv_path(jid), self.csv_path(jid) + ".tmp"):
                 try:
                     os.remove(path)
@@ -418,12 +490,13 @@ class Store:
                 ok = status == "ok"
                 with self.lock, self.db:
                     shutil.copyfile(src, self.csv_path(jid))
-                    self.db.execute("INSERT INTO jobs (id, name, date, status, data, error, progress) "
-                                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    self.db.execute("INSERT INTO jobs (id, name, date, status, data, error, progress, owner_id) "
+                                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                                     (jid, str(name), date, "ok" if ok else "failed", json.dumps(d),
                                      "" if ok else f"kit 1.x job that was {status} there; its rows are kept",
                                      json.dumps({"done": len(d.get("keywords") or []) if ok else 0, "places": places,
-                                                 "stage": "done" if ok else ""})))
+                                                 "stage": "done" if ok else ""}),
+                                     getattr(self, "service_user_id", "") or self.ensure_service_user()))
             except Exception as e:
                 try:
                     os.remove(self.csv_path(jid))
@@ -439,8 +512,10 @@ class Store:
     def csv_path(self, jid):
         return os.path.join(self.folder, f"{jid}.csv")
 
-    def _exists(self, jid):
-        return self.db.execute("SELECT 1 FROM jobs WHERE id = ?", (jid,)).fetchone() is not None
+    def _exists(self, jid, owner_id=None):
+        if owner_id is None:
+            return self.db.execute("SELECT 1 FROM jobs WHERE id = ?", (jid,)).fetchone() is not None
+        return self.db.execute("SELECT 1 FROM jobs WHERE id = ? AND owner_id = ?", (jid, owner_id)).fetchone() is not None
 
     def append(self, jid, rows, cols):
         """Add rows to the job's CSV (the header first on an empty file); the file's size after it,
@@ -496,18 +571,265 @@ class Store:
                                 (status, error[:500], json.dumps(progress), jid))
             return True
 
-    def read_csv(self, jid):
+    def read_csv(self, jid, owner_id=None):
         with self.lock:
+            if owner_id is not None and not self._exists(jid, owner_id):
+                return None
             try:
                 with open(self.csv_path(jid), "rb") as f:
                     return f.read()
             except OSError:
                 return None
 
-    def read_rows(self, jid):
+    def read_rows(self, jid, owner_id=None):
         """The job's rows as dicts ([] before its first row)."""
-        data = self.read_csv(jid)
+        data = self.read_csv(jid, owner_id)
         return list(csv.DictReader(io.StringIO(data.decode("utf-8", "replace")))) if data else []
+
+    # ── Users, Sessions & Saved Leads ──
+    USER_SELECT = ("SELECT id, email, name, company, avatar_color, avatar_photo, prefs, "
+                   "password_salt, password_hash, created_at, updated_at FROM users")
+
+    @staticmethod
+    def _user(r):
+        return {
+            "id": r[0], "email": r[1], "name": r[2], "company": r[3],
+            "avatar_color": r[4], "avatar_photo": r[5],
+            "prefs": json.loads(r[6] or "{}"),
+            "password_salt": r[7], "password_hash": r[8],
+            "created_at": r[9], "updated_at": r[10],
+        }
+
+    @staticmethod
+    def public_user(user):
+        if not user:
+            return None
+        return {
+            "id": user["id"], "email": user["email"], "name": user["name"],
+            "company": user.get("company", ""),
+            "avatar_color": user.get("avatar_color", ""),
+            "avatar_photo": user.get("avatar_photo", ""),
+            "prefs": user.get("prefs") or {},
+            "created_at": user.get("created_at", ""),
+            "updated_at": user.get("updated_at", ""),
+        }
+
+    def create_user(self, email, name, password_salt, password_hash):
+        uid = str(uuid.uuid4())
+        norm_email = str(email).strip().casefold()
+        now = utc_now()
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO users (id, email, name, company, avatar_color, avatar_photo, prefs, "
+                "password_salt, password_hash, created_at, updated_at) VALUES (?, ?, ?, '', '', '', '{}', ?, ?, ?, ?)",
+                (uid, norm_email, str(name).strip(), password_salt, password_hash, now, now))
+        return uid
+
+    def get_user_by_email(self, email):
+        norm_email = str(email or "").strip().casefold()
+        with self.lock:
+            r = self.db.execute(self.USER_SELECT + " WHERE email = ?", (norm_email,)).fetchone()
+        return self._user(r) if r else None
+
+    def get_user(self, user_id):
+        with self.lock:
+            r = self.db.execute(self.USER_SELECT + " WHERE id = ?", (user_id,)).fetchone()
+        return self._user(r) if r else None
+
+    def update_user_profile(self, user_id, name, company="", avatar_color="", avatar_photo=None):
+        now = utc_now()
+        with self.lock, self.db:
+            cur = self.get_user(user_id)
+            if not cur:
+                return None
+            photo = cur["avatar_photo"] if avatar_photo is None else avatar_photo
+            self.db.execute(
+                "UPDATE users SET name = ?, company = ?, avatar_color = ?, avatar_photo = ?, updated_at = ? WHERE id = ?",
+                (str(name).strip(), str(company or "").strip(), str(avatar_color or "").strip(), photo, now, user_id))
+        return self.get_user(user_id)
+
+    def update_user_prefs(self, user_id, prefs):
+        now = utc_now()
+        with self.lock, self.db:
+            if not self.get_user(user_id):
+                return None
+            self.db.execute("UPDATE users SET prefs = ?, updated_at = ? WHERE id = ?",
+                            (json.dumps(prefs or {}), now, user_id))
+        return self.get_user(user_id)
+
+    def update_user_password(self, user_id, password_salt, password_hash):
+        now = utc_now()
+        with self.lock, self.db:
+            changed = self.db.execute(
+                "UPDATE users SET password_salt = ?, password_hash = ?, updated_at = ? WHERE id = ?",
+                (password_salt, password_hash, now, user_id)).rowcount
+        return bool(changed)
+
+    def update_user_email(self, user_id, email):
+        norm_email = str(email).strip().casefold()
+        now = utc_now()
+        with self.lock, self.db:
+            if not self.get_user(user_id):
+                return None
+            self.db.execute("UPDATE users SET email = ?, updated_at = ? WHERE id = ?",
+                            (norm_email, now, user_id))
+        return self.get_user(user_id)
+
+    def delete_user(self, user_id):
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            self.db.execute("DELETE FROM saved_leads WHERE user_id = ?", (user_id,))
+            gone = self.db.execute("DELETE FROM users WHERE id = ?", (user_id,)).rowcount
+        return bool(gone)
+
+    def create_session(self, user_id, token_hash, csrf_hash, expires_at):
+        now = utc_now()
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO sessions (token_hash, user_id, csrf_hash, created_at, expires_at, revoked_at) "
+                "VALUES (?, ?, ?, ?, ?, '')", (token_hash, user_id, csrf_hash, now, expires_at))
+
+    def get_session(self, token_hash, now=None):
+        now = now or utc_now()
+        with self.lock:
+            r = self.db.execute(
+                "SELECT token_hash, user_id, csrf_hash, created_at, expires_at, revoked_at "
+                "FROM sessions WHERE token_hash = ? AND revoked_at = '' AND expires_at > ?",
+                (token_hash, now)).fetchone()
+        if not r:
+            return None
+        return {"token_hash": r[0], "user_id": r[1], "csrf_hash": r[2],
+                "created_at": r[3], "expires_at": r[4], "revoked_at": r[5]}
+
+    def revoke_other_sessions(self, user_id, keep_token_hash=""):
+        now = utc_now()
+        with self.lock, self.db:
+            changed = self.db.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND token_hash != ? AND revoked_at = ''",
+                (now, user_id, keep_token_hash)).rowcount
+        return changed
+
+    def revoke_session(self, token_hash):
+        now = utc_now()
+        with self.lock, self.db:
+            changed = self.db.execute(
+                "UPDATE sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at = ''",
+                (now, token_hash)).rowcount
+        return bool(changed)
+
+    def purge_sessions(self, now=None):
+        now = now or utc_now()
+        with self.lock, self.db:
+            gone = self.db.execute(
+                "DELETE FROM sessions WHERE expires_at <= ? OR revoked_at != ''", (now,)).rowcount
+        return gone
+
+    LEAD_SELECT = ("SELECT id, user_id, place_key, source_job_id, source_job_name, title, category, "
+                   "phone, emails, website, address, review_rating, review_count, data, saved_at FROM saved_leads")
+
+    @staticmethod
+    def _saved_lead(r):
+        row = json.loads(r[13] or "{}")
+        if not isinstance(row, dict):
+            row = {}
+        out = dict(row)
+        out.update({
+            "id": r[0],
+            "place_key": r[2],
+            "source_job_id": r[3],
+            "source_job_name": r[4],
+            "title": r[5] or out.get("title", ""),
+            "category": r[6] or out.get("category", ""),
+            "phone": r[7] or out.get("phone", ""),
+            "emails": r[8] if r[8] != "" else out.get("emails", ""),
+            "website": r[9] or out.get("website", ""),
+            "address": r[10] or out.get("address", ""),
+            "review_rating": r[11] or out.get("review_rating", ""),
+            "review_count": r[12] or out.get("review_count", ""),
+            "saved_at": r[14],
+        })
+        return out
+
+    def save_leads(self, user_id, rows, job_id="", job_name=""):
+        now = utc_now()
+        inserted = updated = 0
+        with self.lock, self.db:
+            for raw in (rows or []):
+                if not isinstance(raw, dict):
+                    continue
+                clean = {str(k): ("" if v is None else str(v).replace("\x00", ""))
+                         for k, v in raw.items() if k not in ("id", "saved_at", "user_id")}
+                pk = str(place_key(clean) or "").strip() or str(uuid.uuid4())
+                addr = clean.get("address") or ""
+                if not addr and clean.get("complete_address"):
+                    try:
+                        ca = json.loads(clean["complete_address"])
+                        if isinstance(ca, dict):
+                            addr = ", ".join(str(ca[k]) for k in ("street", "borough", "city", "state", "postal_code", "country") if ca.get(k))
+                    except ValueError:
+                        addr = clean.get("complete_address", "")
+                existing = self.db.execute(
+                    "SELECT id FROM saved_leads WHERE user_id = ? AND place_key = ?", (user_id, pk)).fetchone()
+                vals = (
+                    str(job_id or clean.get("source_job_id") or "")[:64],
+                    str(job_name or clean.get("source_job_name") or "")[:200],
+                    clean.get("title", "")[:300],
+                    clean.get("category", "")[:200],
+                    clean.get("phone", "")[:100],
+                    clean.get("emails", "")[:500],
+                    clean.get("website", "")[:500],
+                    addr[:500],
+                    clean.get("review_rating", "")[:20],
+                    clean.get("review_count", "")[:20],
+                    json.dumps(clean, ensure_ascii=False),
+                    now,
+                )
+                if existing:
+                    self.db.execute(
+                        "UPDATE saved_leads SET source_job_id = ?, source_job_name = ?, title = ?, category = ?, "
+                        "phone = ?, emails = ?, website = ?, address = ?, review_rating = ?, review_count = ?, "
+                        "data = ?, saved_at = ? WHERE id = ? AND user_id = ?",
+                        vals + (existing[0], user_id))
+                    updated += 1
+                else:
+                    lid = str(uuid.uuid4())
+                    self.db.execute(
+                        "INSERT INTO saved_leads (id, user_id, place_key, source_job_id, source_job_name, "
+                        "title, category, phone, emails, website, address, review_rating, review_count, data, saved_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (lid, user_id, pk) + vals)
+                    inserted += 1
+            total = self.db.execute("SELECT COUNT(*) FROM saved_leads WHERE user_id = ?", (user_id,)).fetchone()[0]
+        return {"saved": inserted + updated, "inserted": inserted, "updated": updated, "total": total}
+
+    def list_saved_leads(self, user_id):
+        with self.lock:
+            rows = self.db.execute(self.LEAD_SELECT + " WHERE user_id = ? ORDER BY saved_at DESC, rowid DESC", (user_id,)).fetchall()
+        return [self._saved_lead(r) for r in rows]
+
+    def get_saved_lead(self, user_id, lead_id):
+        with self.lock:
+            r = self.db.execute(self.LEAD_SELECT + " WHERE user_id = ? AND id = ?", (user_id, lead_id)).fetchone()
+        return self._saved_lead(r) if r else None
+
+    def delete_saved_lead(self, user_id, lead_id):
+        with self.lock, self.db:
+            gone = self.db.execute("DELETE FROM saved_leads WHERE user_id = ? AND id = ?", (user_id, lead_id)).rowcount
+        return bool(gone)
+
+    def clear_saved_leads(self, user_id):
+        with self.lock, self.db:
+            gone = self.db.execute("DELETE FROM saved_leads WHERE user_id = ?", (user_id,)).rowcount
+        return gone
+
+    def csrf_secret(self):
+        with self.lock, self.db:
+            row = self.db.execute("SELECT v FROM engine_meta WHERE k = 'csrf_secret'").fetchone()
+            if row:
+                return bytes.fromhex(row[0])
+            raw = secrets.token_bytes(32)
+            self.db.execute("INSERT INTO engine_meta (k, v) VALUES ('csrf_secret', ?)", (raw.hex(),))
+            return raw
 
 
 def public(job):

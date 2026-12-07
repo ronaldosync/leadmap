@@ -5,7 +5,6 @@
 *.csv
 results-*.json
 /*.json
-!/vercel.json
 out/
 output/
 gmaps-output/
@@ -21,6 +20,3 @@ Thumbs.db
 
 # The engine's jobs, results, logs and downloaded Chrome
 .engine/
-
-# Generated static docs site (built by scripts/build_docs.py on Vercel)
-public/
