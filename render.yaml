@@ -1,0 +1,13 @@
+# Render Blueprint: deploys the LeadMap engine (engine/serve.py + engine/ui_extra.py)
+# as a Docker web service. Render sets $PORT automatically (honored by the Dockerfile).
+services:
+  - type: web
+    name: leadmap
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
+    envVars:
+      - key: SCRAPER_API_KEY
+        generateValue: true
+      - key: SCRAPER_HEADLESS
+        value: "true"

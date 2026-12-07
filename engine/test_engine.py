@@ -588,6 +588,26 @@ class ApiKey(Server):
         self.assertEqual(self.call("GET", "/")[0], 200)  # the page holds no data; it asks for the key
 
 
+class PublicHost(unittest.TestCase):
+    """Behind a public hostname (Render sets RENDER_EXTERNAL_HOSTNAME) that exact host
+    is accepted alongside localhost; everywhere else only localhost answers."""
+
+    def test_public_host_and_origin(self):
+        with unittest.mock.patch.object(serve, "_PUBLIC_HOST", "leadmap-xyz.onrender.com"):
+            self.assertTrue(serve._public_host_ok("leadmap-xyz.onrender.com"))
+            self.assertTrue(serve._public_host_ok("leadmap-xyz.onrender.com:443"))
+            self.assertFalse(serve._public_host_ok("evil.onrender.com"))
+            self.assertFalse(serve._public_host_ok("leadmap-xyz.onrender.com.evil.com"))
+            self.assertFalse(serve._public_host_ok(""))
+            self.assertTrue(serve._public_origin_ok("https://leadmap-xyz.onrender.com"))
+            self.assertFalse(serve._public_origin_ok("https://evil.onrender.com"))
+            self.assertFalse(serve._public_origin_ok("ftp://leadmap-xyz.onrender.com"))
+        with unittest.mock.patch.object(serve, "_PUBLIC_HOST", ""):
+            self.assertFalse(serve._public_host_ok("leadmap-xyz.onrender.com"))
+            self.assertFalse(serve._public_origin_ok("https://leadmap-xyz.onrender.com"))
+        self.assertTrue(serve.HOST_OK.match("localhost:8080"))  # localhost still answers
+
+
 class Bind(Fakes):
     """--host 0.0.0.0 is for the Docker image; elsewhere the engine keeps to loopback."""
 

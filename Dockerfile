@@ -20,4 +20,5 @@ ENV CHROME=/usr/bin/chromium PYTHONUNBUFFERED=1
 EXPOSE 8080
 # 0.0.0.0 inside the container, so Docker can forward the port; docker-compose.yml publishes it on
 # the host's 127.0.0.1 only, and the engine still refuses a Host or Origin that is not localhost.
-CMD ["python", "engine/serve.py", "--host", "0.0.0.0", "--port", "8080"]
+# Hosts like Render inject $PORT: honor it, defaulting to 8080 (docker compose).
+CMD ["sh", "-c", "python engine/serve.py --host 0.0.0.0 --port ${PORT:-8080}"]

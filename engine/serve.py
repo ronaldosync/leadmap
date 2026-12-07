@@ -70,6 +70,23 @@ MAX_BODY = 1 << 20
 LOCAL = r"(localhost|127\.0\.0\.1|\[::1\])"
 HOST_OK = re.compile(rf"^{LOCAL}(:\d{{1,5}})?$", re.I)
 ORIGIN_OK = re.compile(rf"^https?://{LOCAL}(:\d{{1,5}})?$", re.I)
+# Hosting the engine behind a public hostname (Render sets RENDER_EXTERNAL_HOSTNAME on its own):
+# that exact host is accepted alongside localhost, so the web UI works over the network.
+_PUBLIC_HOST = (os.environ.get("SCRAPER_PUBLIC_HOST", "") or os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")).lower()
+
+
+def _public_host_ok(host):
+    """The public hostname, exact, with an optional port."""
+    return bool(_PUBLIC_HOST) and (host or "").lower().split(":")[0] == _PUBLIC_HOST
+
+
+def _public_origin_ok(origin):
+    """http(s)://<public host>, so the served page can post back to its own engine."""
+    try:
+        u = urllib.parse.urlsplit(origin)
+    except ValueError:
+        return False
+    return bool(_PUBLIC_HOST) and u.scheme in ("http", "https") and (u.hostname or "").lower() == _PUBLIC_HOST
 JOB_PATH = re.compile(r"^/api/v1/jobs/([0-9a-f-]{36})(/download)?$")
 LEAD_PATH = re.compile(r"^/api/v1/leads/([0-9a-f-]{36})$")
 JOB_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -2391,12 +2408,12 @@ class Handler(BaseHTTPRequestHandler):
     def guard(self):
         """Host (DNS rebinding) and Origin (cross-site posts) checks, plus the optional key."""
         host = self.headers.get("Host", "")
-        if not HOST_OK.match(host):
+        if not (HOST_OK.match(host) or _public_host_ok(host)):
             self.close_connection = True
             self.fail(421, "this engine answers to localhost only")
             return False
         origin = self.headers.get("Origin")  # only this page: a dev server on another local port is another site
-        if origin is not None and not (ORIGIN_OK.match(origin) and origin.split("://", 1)[1].lower() == host.lower()):
+        if origin is not None and not ((ORIGIN_OK.match(origin) or _public_origin_ok(origin)) and origin.split("://", 1)[1].lower() == host.lower()):
             self.close_connection = True
             self.fail(403, "requests from other websites are refused")
             return False
