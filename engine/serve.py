@@ -634,7 +634,7 @@ load(); setInterval(load, 3000);
   const num = v => (String(v).replace(/^v/, '').split('.').slice(0, 3).map(x => parseInt(x, 10) || 0));
   const newer = (a, b) => {{ const x = num(a), y = num(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]; return false; }};
   function show(tag) {{
-    if (!/^v?\d+\.\d+\.\d+/.test(tag || '') || !newer(tag, mine)) return;
+    if (!/^v?\\d+\\.\\d+\\.\\d+/.test(tag || '') || !newer(tag, mine)) return;
     $('up-v').textContent = String(tag).replace(/^v/, '').slice(0, 20);
     $('up-link').href = '{repo}/releases/tag/' + encodeURIComponent(tag);
     $('update').hidden = false;
