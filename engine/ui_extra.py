@@ -42,6 +42,36 @@ CSS = r"""
 .err { color: var(--bad); font-size: 13px; min-height: 20px; margin: 12px 0 0; }
 .okm { color: var(--accent); font-size: 13px; }
 .mu { color: var(--ink-soft); font-size: 13px; }
+/* ---- login v2: painel com gradiente, cartão elevado e foco visível ---- */
+.auth { grid-template-columns: 1.12fr 1fr; background: var(--bg); }
+.auth-l { position: relative; overflow: hidden; isolation: isolate;
+  background: linear-gradient(160deg, var(--surface) 0%, var(--bg) 62%); border-right: 1px solid var(--border); }
+.auth-l::before { content: ""; position: absolute; z-index: -1; width: 480px; height: 480px; right: -160px; top: -140px;
+  background: radial-gradient(circle, var(--accent) 0%, transparent 62%); opacity: .14; }
+.auth-l::after { content: ""; position: absolute; z-index: -1; width: 380px; height: 380px; left: -140px; bottom: -140px;
+  background: radial-gradient(circle, var(--accent) 0%, transparent 62%); opacity: .08; }
+.auth .brand { font-size: 17px; font-weight: 700; letter-spacing: .01em; }
+.at { font-size: clamp(38px,4.8vw,62px); }
+.auth .mu { font-size: 14px; line-height: 1.65; max-width: 46ch; }
+.afeat { list-style: none; margin: 26px 0 0; padding: 0; display: grid; gap: 12px; }
+.afeat li { display: flex; gap: 12px; align-items: flex-start; font-size: 14px; }
+.afeat b { display: block; font-weight: 600; }
+.afeat span { color: var(--ink-soft); font-size: 13px; }
+.afeat .tick { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--accent); color: var(--accent-ink); font-size: 13px; font-weight: 700; margin-top: 1px; }
+.auth .ring { filter: drop-shadow(0 0 26px var(--accent)); opacity: .9; }
+.auth-r { background: radial-gradient(600px 400px at 50% 0%, var(--surface) 0%, var(--bg) 70%); }
+.auth .acard { box-shadow: 0 30px 80px rgba(0,0,0,.45); padding: 34px 32px; }
+.auth .acard h2 { font-size: 30px; letter-spacing: -.01em; }
+.auth .seg2 { background: var(--surface-2); }
+.auth .fi { transition: border-color .15s, box-shadow .15s, transform .15s; }
+.auth .fi:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--surface-3); }
+.auth .fi::placeholder { color: var(--ink-soft); opacity: .7; }
+.auth .btn-primary { transition: transform .12s, filter .12s; }
+.auth .btn-primary:hover { filter: brightness(1.07); }
+.auth .btn-primary:active { transform: scale(.98); }
+.auth .err:not(:empty) { animation: aShake .25s ease-out; }
+@keyframes aShake { 25% { transform: translateX(-4px); } 75% { transform: translateX(4px); } }
 .uw { position: relative; }
 button.avatar { border: 0; cursor: pointer; }
 .um { position: absolute; right: 0; top: 52px; z-index: 40; min-width: 230px; background: var(--surface); border: 1px solid var(--border); border-radius: 20px; padding: 16px; display: grid; gap: 2px; box-shadow: 0 20px 40px rgba(0,0,0,.35); }
@@ -263,7 +293,13 @@ AUTH = r"""
   <section class="auth-l">
     <div class="brand">@BRAND@<span class="brand-name">LeadMap</span></div>
     <div><h2 class="at">Encontre clientes em qualquer cidade.</h2>
-    <p class="mu">Busque empresas no Google Maps, salve seus leads direto na sua conta e acompanhe tudo no banco de dados local.</p></div>
+    <p class="mu">Busque empresas no Google Maps, salve seus leads direto na sua conta e acompanhe tudo no banco de dados local.</p>
+    <ul class="afeat">
+      <li><span class="tick" aria-hidden="true">✓</span><div><b>Busca por cidade e segmento</b><span>Do bairro ao país, com raio e profundidade ajustáveis.</span></div></li>
+      <li><span class="tick" aria-hidden="true">✓</span><div><b>E-mails, telefones e redes sociais</b><span>Extraídos do site de cada empresa, prontos para contato.</span></div></li>
+      <li><span class="tick" aria-hidden="true">✓</span><div><b>Exporte em CSV</b><span>Planilha limpa para o seu CRM ou disparo.</span></div></li>
+      <li><span class="tick" aria-hidden="true">✓</span><div><b>100% local e privado</b><span>Contas, jobs e leads ficam nesta máquina.</span></div></li>
+    </ul></div>
     <svg class="chart ring" viewBox="0 0 160 160" aria-hidden="true">
       <circle class="dn1" cx="80" cy="80" r="60" fill="none" stroke-width="24" stroke-dasharray="167 400" transform="rotate(-90 80 80)"/>
       <circle class="dn2" cx="80" cy="80" r="60" fill="none" stroke-width="24" stroke-dasharray="102 400" stroke-dashoffset="-170" transform="rotate(-90 80 80)"/>
